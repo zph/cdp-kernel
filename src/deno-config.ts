@@ -7,8 +7,9 @@
 // because cells are transpiled by esbuild in the host, not by Deno.
 
 import { existsSync, readFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import type { CellTransformOptions, JsxOptions } from "./transform.ts";
+import { isTrustedCandidate, trustedAncestors } from "../runtime/node-hooks.mjs";
 
 export type { CellTransformOptions, JsxOptions };
 
@@ -17,13 +18,15 @@ export const DENO_CONFIG_NAMES = ["deno.json", "deno.jsonc"] as const;
 
 /** The nearest deno.json(c) at or above `startDir`, as Deno resolves it. */
 export function findDenoConfig(startDir: string): string | null {
-  for (let dir = startDir; ; dir = dirname(dir)) {
+  // AUDITFIX-002, AUDITFIX-003, AUDITFIX-020: only from trusted directories.
+  const trusted = trustedAncestors(startDir);
+  for (const dir of trusted) {
     for (const name of DENO_CONFIG_NAMES) {
       const candidate = join(dir, name);
-      if (existsSync(candidate)) return candidate;
+      if (existsSync(candidate)) return isTrustedCandidate(candidate) ? candidate : null;
     }
-    if (dirname(dir) === dir) return null;
   }
+  return null;
 }
 
 /**

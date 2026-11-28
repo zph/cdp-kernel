@@ -22,17 +22,21 @@ import { runtimeDir, VERSION } from "./package.ts";
 import { withStartTimeout } from "./target-api.ts";
 import { cellMeta, WORKER_MODULES, type WorkerHost } from "./workerd-target.ts";
 import type { WsChannel } from "./ws-client.ts";
+import { isTrustedCandidate, trustedAncestors } from "../runtime/node-hooks.mjs";
 
 export const WRANGLER_CONFIGS = ["wrangler.jsonc", "wrangler.json", "wrangler.toml"];
 
 /** The nearest wrangler config at or above `cwd`, or null. */
 export function findWranglerConfig(cwd: string): string | null {
-  for (let dir = cwd;; dir = dirname(dir)) {
+  // AUDITFIX-002, AUDITFIX-003, AUDITFIX-020: only from trusted directories.
+  const trusted = trustedAncestors(cwd);
+  for (const dir of trusted) {
     for (const name of WRANGLER_CONFIGS) {
-      if (existsSync(join(dir, name))) return join(dir, name);
+      const candidate = join(dir, name);
+      if (existsSync(candidate)) return isTrustedCandidate(candidate) ? candidate : null;
     }
-    if (dirname(dir) === dir) return null;
   }
+  return null;
 }
 
 /**
@@ -122,12 +126,26 @@ function loadTooling(configPath: string): { wrangler: Wrangler; miniflare: Minif
   } catch {
     throw new Error("wrangler isn't installed in the project (npm install --save-dev wrangler)");
   }
+  // AUDITFIX-020: Node's resolution climbs past the project, so both packages
+  // are checked before either one's code runs.
+  const untrusted = (name: string) =>
+    new Error(`${name} resolves outside the project's trusted directories; install it in the project (npm install --save-dev wrangler)`);
+  if (!isTrustedCandidate(wranglerPath)) throw untrusted("wrangler");
   const fromWrangler = createRequire(wranglerPath);
+  let miniflarePath: string;
+  let miniflarePackage: string;
+  try {
+    miniflarePath = fromWrangler.resolve("miniflare");
+    miniflarePackage = fromWrangler.resolve("miniflare/package.json");
+  } catch {
+    throw new Error("couldn't load the Miniflare that wrangler uses");
+  }
+  if (!isTrustedCandidate(miniflarePath) || !isTrustedCandidate(miniflarePackage)) throw untrusted("miniflare");
   const wrangler: unknown = fromWrangler(wranglerPath);
-  const miniflare: unknown = fromWrangler("miniflare");
+  const miniflare: unknown = fromWrangler(miniflarePath);
   if (!isWrangler(wrangler)) throw new Error("this wrangler has no unstable_getMiniflareWorkerOptions");
   if (!isMiniflareModule(miniflare)) throw new Error("couldn't load the Miniflare that wrangler uses");
-  const pkg: unknown = JSON.parse(readFileSync(fromWrangler.resolve("miniflare/package.json"), "utf8"));
+  const pkg: unknown = JSON.parse(readFileSync(miniflarePackage, "utf8"));
   const version = isRecord(pkg) && typeof pkg.version === "string" ? pkg.version : "";
   return { wrangler, miniflare, version };
 }

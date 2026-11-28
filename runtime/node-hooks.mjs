@@ -20,10 +20,10 @@
 // has no registerHooks, and a missing named export fails at link time.
 import module from "node:module";
 import { spawn, spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { createHash, randomBytes } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const SPEC_RE = /^((?:@[^/@]+\/)?[^/@]+)(?:@([^/]+))?(\/.*)?$/;
@@ -87,6 +87,93 @@ export function installCommand(installer, alias, name, range) {
   return name.startsWith("@jsr/") ? { cmd: "npm", args, env: { npm_config_allow_remote: "root" } } : { cmd: "npm", args };
 }
 
+// --- Trusted directories (AUDITFIX-001..005, 020) ------------------------------
+// Project files found by walking up from the notebook (its typescript, wrangler
+// config, deno.json, lockfile) are only used from directories no other user can
+// write: else anyone who can write /tmp could plant code the host runs.
+
+/** Group and other write bits (AUDITFIX-001). */
+const TRUST_WRITE_MASK = 0o022;
+const ROOT_UID = 0;
+
+/** `options.uid`: undefined is this process's uid; null is no POSIX uid (Windows), where all is trusted (AUDITFIX-005). */
+function trustUid(options) {
+  if (options?.uid !== undefined) return options.uid;
+  return process.getuid?.() ?? null;
+}
+
+function dirTrusted(dir, uid, stat = statSync) {
+  try {
+    // Follows symlinks, so reported paths stay as the user wrote them.
+    const st = stat(dir);
+    return st.isDirectory() && (st.uid === uid || st.uid === ROOT_UID) && (st.mode & TRUST_WRITE_MASK) === 0;
+  } catch {
+    return false;
+  }
+}
+
+/** AUDITFIX-001: owned by this uid or root, and not writable by group or other. */
+export function isTrustedDir(dir, options) {
+  const uid = trustUid(options);
+  return uid === null || dirTrusted(dir, uid);
+}
+
+/**
+ * AUDITFIX-002, AUDITFIX-003: `start` and its ancestors, outermost last,
+ * stopping before the first untrusted one; [] when `start` itself is untrusted.
+ */
+export function trustedAncestors(start, options) {
+  const uid = trustUid(options);
+  const out = [];
+  for (let at = resolve(start);; at = dirname(at)) {
+    if (uid !== null && !dirTrusted(at, uid)) return out;
+    out.push(at);
+    if (dirname(at) === at) return out;
+  }
+}
+
+/** The sticky bit: only an entry's owner may rename or remove it (/tmp). */
+const STICKY_BIT = 0o1000;
+
+/**
+ * AUDITFIX-020: whether a candidate (file or directory) is on a safe path.
+ * Its real path (symlinks resolved) must have every directory, from the
+ * candidate (a directory) or its parent (a file) up to `/`, trusted; a
+ * root-owned sticky directory (/tmp) may be writable by others when the
+ * directory below it on the path is trusted, since no one else can then
+ * move that directory. `options.stat` and `options.realpath` are for tests.
+ */
+export function isTrustedCandidate(path, options) {
+  const uid = trustUid(options);
+  if (uid === null) return true;
+  const stat = options?.stat ?? statSync;
+  const realpath = options?.realpath ?? realpathSync;
+  let real;
+  let start;
+  try {
+    real = realpath(resolve(path));
+    start = stat(real).isDirectory() ? real : dirname(real);
+  } catch {
+    return false;
+  }
+  let below = null; // whether the directory below `at` on the path is trusted
+  for (let at = start;; at = dirname(at)) {
+    const trusted = dirTrusted(at, uid, stat);
+    if (!trusted && !(below === true && stickyRootDir(at, stat))) return false;
+    below = trusted;
+    if (dirname(at) === at) return true;
+  }
+}
+
+function stickyRootDir(dir, stat) {
+  try {
+    const st = stat(dir);
+    return st.isDirectory() && st.uid === ROOT_UID && (st.mode & STICKY_BIT) !== 0;
+  } catch {
+    return false;
+  }
+}
+
 // --- Lockfile (#14) -----------------------------------------------------------
 // A cdp-kernel.lock.json at or above the notebook pins each npm:/jsr:
 // request to the exact version it first resolved to, so the same notebook
@@ -94,13 +181,18 @@ export function installCommand(installer, alias, name, range) {
 // `{}` in it) to start locking; the kernel then fills it in.
 
 export const LOCK_FILE = "cdp-kernel.lock.json";
+const TMP_SUFFIX_BYTES = 8;
+const LOCK_FILE_MODE = 0o644;
 
 /** The nearest cdp-kernel.lock.json at or above `dir`, or null. */
 export function findLockFile(dir) {
-  for (let at = dir;; at = dirname(at)) {
-    if (existsSync(join(at, LOCK_FILE))) return join(at, LOCK_FILE);
-    if (dirname(at) === at) return null;
+  // AUDITFIX-002, AUDITFIX-020: only from trusted directories.
+  const trusted = trustedAncestors(dir);
+  for (const at of trusted) {
+    const candidate = join(at, LOCK_FILE);
+    if (existsSync(candidate)) return isTrustedCandidate(candidate) ? candidate : null;
   }
+  return null;
 }
 
 /** `{ version: 1, packages: { "name@range": "exact version" } }`; `{}` counts as empty. */
@@ -122,9 +214,17 @@ export function readLock(path) {
  */
 export function writeLock(path, lock) {
   const packages = Object.fromEntries(Object.entries(lock.packages).sort(([a], [b]) => a.localeCompare(b)));
-  const tmp = `${path}.${process.pid}.tmp`;
-  writeFileSync(tmp, JSON.stringify({ version: 1, packages }, null, 2) + "\n");
-  renameSync(tmp, path);
+  // AUDITFIX-004: an unpredictable name, created exclusively (O_EXCL fails on
+  // anything already there, a symlink included), then renamed over `path`,
+  // which replaces a symlink rather than writing through it.
+  const tmp = `${path}.${randomBytes(TMP_SUFFIX_BYTES).toString("hex")}.tmp`;
+  try {
+    writeFileSync(tmp, JSON.stringify({ version: 1, packages }, null, 2) + "\n", { flag: "wx", mode: LOCK_FILE_MODE });
+    renameSync(tmp, path);
+  } catch (err) {
+    rmSync(tmp, { force: true });
+    throw err;
+  }
 }
 
 // --- Serialized installs (#14) -------------------------------------------------

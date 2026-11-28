@@ -74,7 +74,8 @@ export class DenoResolver {
     try {
       const entry = join(dir, "entry.ts");
       writeFileSync(entry, `import ${JSON.stringify(specifier)};\n`);
-      const flags = this.#config === null ? ["--node-modules-dir=none"] : ["--config", this.#config];
+      // AUDITFIX-019: --no-config, so no deno.json above the temporary entry is read.
+      const flags = this.#config === null ? ["--no-config", "--node-modules-dir=none"] : ["--config", this.#config];
       const result = this.#run(["info", "--json", "--no-lock", ...flags, entry]);
       if (result.status !== 0) return null;
       return this.#read(JSON.parse(result.stdout) as DenoInfo);

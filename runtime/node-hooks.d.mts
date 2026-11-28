@@ -85,3 +85,23 @@ export function loadTypeScript(
   binary: string | undefined,
 ): LoadResult;
 export function installNodeResolveHooks(urls: { shimUrl: string; replUrl: string }): void;
+
+/** `uid`: omitted for this process's uid; null for a platform without POSIX uids (everything trusted). */
+export interface TrustOptions {
+  uid?: number | null;
+}
+/** AUDITFIX-001: owned by this uid or root, and not writable by group or other. */
+export function isTrustedDir(dir: string, options?: TrustOptions): boolean;
+/** AUDITFIX-002: `start` and its ancestors up to (not including) the first untrusted one. */
+export function trustedAncestors(start: string, options?: TrustOptions): string[];
+/** A stat for tests: the fields the trust checks read. */
+export interface TrustStat {
+  uid: number;
+  mode: number;
+  isDirectory(): boolean;
+}
+/** AUDITFIX-020: `path`'s real path is safe: every directory up to `/` trusted, a root sticky one allowed above a trusted one. */
+export function isTrustedCandidate(
+  path: string,
+  options?: TrustOptions & { stat?: (path: string) => TrustStat; realpath?: (path: string) => string },
+): boolean;

@@ -7,9 +7,9 @@
 
 import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
-import { dirname, join, resolve } from "node:path";
+import { join } from "node:path";
 import type TS from "typescript";
-import { ensureInstalledAsync, installedPackageDir } from "../runtime/node-hooks.mjs";
+import { ensureInstalledAsync, installedPackageDir, isTrustedCandidate, trustedAncestors } from "../runtime/node-hooks.mjs";
 
 /**
  * The TypeScript a cache install takes: the range the kernel is tested
@@ -48,12 +48,16 @@ function supported(version: string): boolean {
  * global folders, which aren't the project's.
  */
 export function projectTypeScript(notebookDir: string): FoundTypeScript | null {
-  for (let at = resolve(notebookDir);; at = dirname(at)) {
+  // AUDITFIX-002, AUDITFIX-003: only trusted directories are searched;
+  // AUDITFIX-020: and the package must not sit under an untrusted one.
+  const trusted = trustedAncestors(notebookDir);
+  for (const at of trusted) {
     const dir = join(at, "node_modules", "typescript");
     const version = readVersion(dir);
-    if (version !== null) return supported(version) ? { dir, version, from: "project" } : null;
-    if (dirname(at) === at) return null;
+    if (version === null) continue;
+    return supported(version) && isTrustedCandidate(dir) ? { dir, version, from: "project" } : null;
   }
+  return null;
 }
 
 /** The typescript in the kernel's npm cache, if it's installed. Installs nothing. */
