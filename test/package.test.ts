@@ -1,9 +1,11 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
+import { hasBun } from "./bun.ts";
 import {
   dependencyCutoff,
   isInsideNodeModules,
@@ -63,7 +65,9 @@ test("no other source file hardcodes a version", () => {
   // placeholders, not cdp-kernel's own version.
   const allowed = new Map([
     ["runtime/widget.mjs", ["2.1.0"]], // ipywidgets message protocol
-    ["runtime/deno-compat.mjs", ["0.0.0-cdp-kernel"]], // Deno.version.deno placeholder
+    ["runtime/deno-compat.mjs", ["0.0.0-cdp-kernel", "5.6.2"]], // Deno.version.deno placeholder; the oracle's TypeScript version
+    ["runtime/deno-members.mjs", ["2.1.10"]], // generated: the oracle Deno version (Deno.version.deno on the Bun kernel)
+    ["src/bun-version.ts", ["1.4.5"]], // DENOC-022: the Bun the tests pin, not cdp-kernel's version
   ]);
   const files = [
     ...readdirSync(new URL("src/", root)).filter((f) => f.endsWith(".ts")).map((f) => `src/${f}`),
@@ -224,3 +228,43 @@ test("runtimeDir leaves nothing behind when a fetch fails", async (t) => {
   assert.deepEqual(entries, []);
 });
 
+
+const RELATIVE_IMPORT = /(?:\bfrom\s*|\bimport\s*\(\s*|^\s*import\s+)["'](\.\/[^"']+)["']/gm;
+
+test("BUNK-018: every relative import of a published runtime file is published too", () => {
+  const listed = new Set<string>(RUNTIME_FILES);
+  const missing: string[] = [];
+  for (const file of RUNTIME_FILES) {
+    const text = readFileSync(new URL(`runtime/${file}`, root), "utf8");
+    for (const [, target] of text.matchAll(RELATIVE_IMPORT)) {
+      if (target.endsWith(".d.mts")) continue; // JSDoc types, erased at run time
+      const name = target.slice("./".length);
+      if (!listed.has(name)) missing.push(`${file} imports ${target}`);
+    }
+  }
+  assert.deepEqual(missing, []);
+});
+
+const STARTUP_FAILURE_TIMEOUT_MS = 120_000;
+const STARTUP_WATCHDOG_MS = 60_000; // only reaps a hung child so the test fails instead of leaking it
+const CHANNEL_FD_INDEX = 3;
+
+test("BUNK-018: a bootstrap that cannot load a module exits non-zero and names it on stderr", { skip: !hasBun(), timeout: STARTUP_FAILURE_TIMEOUT_MS }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), "cdpk-rt-missing-"));
+  try {
+    for (const file of RUNTIME_FILES) if (file !== "checkpoint.mjs") copyFileSync(new URL(`runtime/${file}`, root), join(dir, file));
+    const child = spawn("bun", ["--no-install", join(dir, "bootstrap.mjs")], { stdio: ["pipe", "pipe", "pipe", "pipe"] });
+    assert.ok(child.stdio[CHANNEL_FD_INDEX] !== null);
+    let stderr = "";
+    child.stderr!.setEncoding("utf8");
+    child.stderr!.on("data", (chunk: string) => (stderr += chunk));
+    const watchdog = setTimeout(() => child.kill("SIGKILL"), STARTUP_WATCHDOG_MS);
+    const exit = await new Promise<{ code: number | null; signal: string | null }>((done) => child.on("exit", (code, signal) => done({ code, signal })));
+    clearTimeout(watchdog);
+    assert.equal(exit.signal, null, "bootstrap hung until it was killed");
+    assert.ok(exit.code !== null && exit.code !== 0);
+    assert.match(stderr, /checkpoint\.mjs/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

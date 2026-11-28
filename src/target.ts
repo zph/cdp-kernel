@@ -127,9 +127,23 @@ const MARKER_PREFIX = "\x1b[cdpk:";
 const RECORD_PREFIX = "\x1b[cdpk:<";
 const RECORD_RE = /\x1b\[cdpk:<([^\x1b]*)\x1b\]/;
 
-function isPartialMarker(tail: string): boolean {
-  if (tail.length >= MAX_MARKER_LEN) return false;
-  return MARKER_PREFIX.startsWith(tail) || /^\x1b\[cdpk:\d*m?\]?$/.test(tail);
+type MarkerMatcher = { re: RegExp; isPartial: (tail: string) => boolean };
+
+/** BUNK-027: with a nonce, only markers that carry it are markers. */
+function markerMatcher(nonce: string | undefined): MarkerMatcher {
+  if (nonce === undefined) {
+    return {
+      re: MARKER_RE,
+      isPartial: (tail) => tail.length < MAX_MARKER_LEN && (MARKER_PREFIX.startsWith(tail) || /^\x1b\[cdpk:\d*m?\]?$/.test(tail)),
+    };
+  }
+  const prefix = `${MARKER_PREFIX}${nonce}:`;
+  const maxLen = prefix.length + MAX_MARKER_LEN;
+  const tailRe = new RegExp(`^\\x1b\\[cdpk:${nonce}:\\d*m?\\]?$`);
+  return {
+    re: new RegExp(`\\x1b\\[cdpk:${nonce}:(\\d+)(m?)\\]\\x1b`),
+    isPartial: (tail) => tail.length < maxLen && (prefix.startsWith(tail) || tailRe.test(tail)),
+  };
 }
 
 /**
@@ -151,6 +165,8 @@ export class PipeDemux {
   #waiters: { n: number; resolve: () => void }[] = [];
   /** The gated marker the pipe is paused on, if any. */
   #gatedOn: number | null = null;
+  #releaseGate: (() => void) | null = null;
+  readonly #marker: MarkerMatcher;
   readonly onText: (text: string) => void;
   readonly gate: (n: number) => Promise<void>;
   readonly onMessage: ((msg: TargetMessage) => void) | null;
@@ -159,7 +175,9 @@ export class PipeDemux {
     onText: (text: string) => void,
     gate: (n: number) => Promise<void> = () => Promise.resolve(),
     onMessage: ((msg: TargetMessage) => void) | null = null,
+    options: { nonce?: string } = {},
   ) {
+    this.#marker = markerMatcher(options.nonce);
     this.onText = onText;
     this.gate = gate;
     this.onMessage = onMessage;
@@ -168,7 +186,7 @@ export class PipeDemux {
   push(chunk: string): void {
     this.#buffer += chunk;
     for (;;) {
-      const m = MARKER_RE.exec(this.#buffer);
+      const m = this.#marker.re.exec(this.#buffer);
       const r = this.onMessage ? RECORD_RE.exec(this.#buffer) : null;
       const first = m && r ? (m.index < r.index ? m : r) : m ?? r;
       if (!first) break;
@@ -187,7 +205,7 @@ export class PipeDemux {
     // whose only ESC after its prefix is a final one.
     const esc = this.#buffer.lastIndexOf("\x1b");
     const tail = esc === -1 ? "" : this.#buffer.slice(esc);
-    let holdFrom = esc !== -1 && isPartialMarker(tail) ? esc : this.#buffer.length;
+    let holdFrom = esc !== -1 && this.#marker.isPartial(tail) ? esc : this.#buffer.length;
     const record = this.onMessage ? this.#buffer.lastIndexOf(RECORD_PREFIX) : -1;
     if (record !== -1) {
       const next = this.#buffer.indexOf("\x1b", record + RECORD_PREFIX.length);
@@ -200,8 +218,26 @@ export class PipeDemux {
     void this.#pump();
   }
 
-  async #pump(): Promise<void> {
-    if (this.#pumping) return;
+  /** Waits on the gate for `n`, unless close() releases it first. */
+  async #gated(n: number): Promise<void> {
+    this.#gatedOn = n;
+    const released = new Promise<void>((resolve) => (this.#releaseGate = resolve));
+    try {
+      await Promise.race([this.gate(n), released]);
+    } finally {
+      this.#releaseGate = null;
+      this.#gatedOn = null;
+    }
+  }
+
+  #pumpDone: Promise<void> = Promise.resolve();
+
+  #pump(): Promise<void> {
+    if (!this.#pumping) this.#pumpDone = this.#runPump();
+    return this.#pumpDone;
+  }
+
+  async #runPump(): Promise<void> {
     this.#pumping = true;
     try {
       for (let item = this.#items.shift(); item; item = this.#items.shift()) {
@@ -212,19 +248,11 @@ export class PipeDemux {
         if ("message" in item) {
           this.#reach(item.message.barrier);
           this.onMessage?.(item.message);
-          if (!this.#closed) {
-            this.#gatedOn = item.message.barrier;
-            await this.gate(item.message.barrier);
-            this.#gatedOn = null;
-          }
+          if (!this.#closed) await this.#gated(item.message.barrier);
           continue;
         }
         this.#reach(item.barrier);
-        if (item.gated && !this.#closed) {
-          this.#gatedOn = item.barrier;
-          await this.gate(item.barrier);
-          this.#gatedOn = null;
-        }
+        if (item.gated && !this.#closed) await this.#gated(item.barrier);
       }
     } finally {
       this.#pumping = false;
@@ -256,13 +284,18 @@ export class PipeDemux {
     };
   }
 
-  /** Release everything (the process died). */
-  close(): void {
+  /**
+   * Release everything (the process died): no new gate wait starts, a wait in
+   * progress is released, and the returned promise resolves once the pump has
+   * emitted every queued item (BUNK-022).
+   */
+  close(): Promise<void> {
     this.#closed = true;
     if (this.#buffer) this.#items.push({ text: this.#buffer });
     this.#buffer = "";
     this.#items.push({ barrier: Number.MAX_SAFE_INTEGER, gated: false });
-    void this.#pump();
+    this.#releaseGate?.();
+    return this.#pump();
   }
 }
 
@@ -325,6 +358,7 @@ export class StderrFilter {
 
 /** Promises keyed by barrier number, resolvable before or after first use. */
 export class Gates {
+  #allOpen = false;
   #map = new Map<number, { promise: Promise<void>; resolve: () => void }>();
   #entry(n: number) {
     let entry = this.#map.get(n);
@@ -337,12 +371,15 @@ export class Gates {
     return entry;
   }
   wait(n: number): Promise<void> {
+    if (this.#allOpen) return Promise.resolve();
     return this.#entry(n).promise;
   }
   open(n: number): void {
     this.#entry(n).resolve();
   }
+  /** Permanent: a wait that starts later resolves at once (BUNK-022). */
   openAll(): void {
+    this.#allOpen = true;
     for (const entry of this.#map.values()) entry.resolve();
     this.#map.clear();
   }
@@ -501,8 +538,8 @@ export class Target implements KernelTarget {
     child.once("exit", (code) => {
       gates.openAll();
       filter.flush();
-      stdout.close();
-      stderr.close();
+      void stdout.close();
+      void stderr.close();
       events.exit(code);
     });
 

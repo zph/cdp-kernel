@@ -1,0 +1,5 @@
+{
+  "name": "sentinel-project",
+  "private": true,
+  "dependencies": { "sentinel-pkg": "file:./pkg" }
+}

@@ -217,3 +217,58 @@ test("launchCommand ignores a deno config for node targets", () => {
   const { args } = launchCommand("node", "/x/bootstrap.mjs", { denoConfig: "/proj/deno.json" });
   assert.ok(!args.includes("--config"));
 });
+
+// BUNK-027: with a per-session nonce, only markers that carry it are markers.
+// Anything else shaped like one is plain text: it neither gates nor moves the
+// barrier count.
+const NONCE = "0123456789abcdef";
+
+test("BUNK-027: PipeDemux with a nonce passes old-style and wrong-nonce markers through as text", async () => {
+  const c = collector();
+  let gated = 0;
+  const demux = new PipeDemux(c.onText, () => (gated++, new Promise<void>(() => {})), null, { nonce: NONCE });
+  const fakes = "a\x1b[cdpk:5m]\x1bb\x1b[cdpk:ffffffffffffffff:6m]\x1bc\x1b[cdpk:999999]\x1bd";
+  demux.push(fakes);
+  await tick();
+  assert.equal(c.joined(), fakes);
+  assert.equal(gated, 0);
+  assert.equal(demux.state().reached, 0);
+});
+
+test("BUNK-027: PipeDemux with a nonce honours its own markers, gated and ungated", async () => {
+  const c = collector();
+  let release = () => {};
+  const demux = new PipeDemux(c.onText, () => new Promise<void>((r) => (release = r)), null, { nonce: NONCE });
+  demux.push(`a\x1b[cdpk:${NONCE}:1]\x1bb\x1b[cdpk:${NONCE}:2m]\x1bc`);
+  await tick();
+  assert.equal(c.joined(), "ab");
+  await demux.waitFor(2);
+  release();
+  await tick();
+  assert.equal(c.joined(), "abc");
+});
+
+test("BUNK-027: PipeDemux with a nonce holds a marker split inside its nonce, and a bare prefix followed by a real marker", async () => {
+  const c = collector();
+  const demux = new PipeDemux(c.onText, () => Promise.resolve(), null, { nonce: NONCE });
+  demux.push(`x\x1b[cdpk:${NONCE.slice(0, 5)}`);
+  await tick();
+  assert.equal(c.joined(), "x");
+  demux.push(`${NONCE.slice(5)}:3]\x1by\x1b[cdpk:`);
+  await tick();
+  await demux.waitFor(3);
+  demux.push(`\x1b[cdpk:${NONCE}:4]\x1bz`);
+  await tick();
+  await demux.waitFor(4);
+  assert.equal(c.joined(), "xy\x1b[cdpk:z");
+});
+
+test("BUNK-022: close() releases a pipe paused on a gated marker whose message never came, and emits the rest", async () => {
+  const c = collector();
+  const demux = new PipeDemux(c.onText, () => new Promise<void>(() => {}), null, { nonce: NONCE });
+  demux.push(`before\x1b[cdpk:${NONCE}:1m]\x1bafter`);
+  await tick();
+  assert.equal(c.joined(), "before");
+  await demux.close();
+  assert.equal(c.joined(), "beforeafter");
+});

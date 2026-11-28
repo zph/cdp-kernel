@@ -66,6 +66,19 @@ warning; its failures don't fail the run or open an issue. Start the
 workflow by hand from the Actions tab (or `gh workflow run latest.yml`)
 to check a release the day it ships.
 
+### Test hooks for the Deno-compat Bun kernel
+
+`cdp-kernel kernel --runtime bun --deno-compat --deno-test-hooks <file>` makes the runtime import `<file>` before it
+installs the loader (DENOC-020, N16). The kernel honours it only when `realpath(<file>)` is inside this package's own
+`test/` directory (a published package has none); anything else is a usage error (exit 2). The path travels in the
+`--cdpk-config` argument as `testHooks`; no environment variable and no cell-reachable API sets it.
+
+The module may export `fetch(request)`, which replaces the remote store's fetch, and `npmInstall(dir, args)`, which
+replaces the npm installer. `test/deno-test-hooks.mjs` is the shared one: it maps `https://fx.test/` to the fixture
+server and fakes the installer. It reads the server's address, when needed, from `.deno-test-hooks.json` in the
+runtime's working directory (the notebook directory, a temp directory the test owns):
+`{"origin": "http://127.0.0.1:PORT", "npmLog": "<optional file>"}`.
+
 ### Soak test
 
 `npm run soak` holds one kernel per runtime (Node, Deno, Bun, workerd and

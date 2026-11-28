@@ -10,7 +10,18 @@
 // runtimes and the language service, and src/browser/ to a Web Worker.
 
 import { type Header, type JsonObject, type KernelMessage, makeHeader, type OutgoingMessage, PROTOCOL_VERSION } from "./message.ts";
-import { Interrupted, type KernelTarget, type TargetEvents, type TargetMessage } from "./target-api.ts";
+import {
+  type CellContext,
+  type CellInfo,
+  type CellNotice,
+  type ExitReason,
+  Interrupted,
+  type KernelTarget,
+  type RestoreReport,
+  RuntimeExited,
+  type TargetEvents,
+  type TargetMessage,
+} from "./target-api.ts";
 import type { Debugger } from "./debugger.ts";
 import type { CellDiagnostic, CellSpan, CompletionResult, RenameResult, SignatureHelp } from "./notebook-types.ts";
 import {
@@ -25,7 +36,71 @@ import {
 import { checkIsComplete, codePointToUtf16Index, exprAtCursor, inspectTarget, utf16ToCodePointIndex } from "./text.ts";
 import { type HistoryEntry, queryHistory } from "./history.ts";
 import type { EvaluateResult } from "./cdp.ts";
+import { LATE_OUTPUT_MAX_BYTES, LateOutput, UNKNOWN_CELL, UNKNOWN_EARLIER_CELL } from "./late-output.ts";
 import { buildTraceback, type CallFrame, type CellRecord, cellName, TRACEBACK_MIME } from "./traceback.ts";
+
+/** The ename of an error for a cell the runtime's exit ended (BUNK-018). */
+export const RUNTIME_EXITED_ENAME = "RuntimeExited";
+export const INTERRUPT_ENAME = "Interrupted";
+/** BUNK-042: where a cell is, for an interrupt that arrives during a checkpoint. */
+const LOG_PREFIX = "[cdp-kernel]";
+
+/** BUNK-021: how a name with no known assigning cell reads in the notice. */
+const NO_ASSIGNING_CELL = "a silent request or a timer";
+
+/** BUNK-021: the notice for the first non-silent cell after a runtime that restores state died. */
+export function restoreNotice(runtime: string, reason: ExitReason, report: RestoreReport | undefined): CellNotice {
+  const from = report?.from ?? null;
+  const restored = report?.restored ?? [];
+  const lost = report?.lost ?? [];
+  const head = `${LOG_PREFIX} ${runtime} stopped (${reason})`;
+  const lines: string[] = [];
+  if (from === null) {
+    lines.push(`${head}; its state was reset`);
+  } else {
+    const where = from.count === null
+      ? "the newest checkpoint"
+      : `${from.phase === "pre" ? "before" : "after"} cell [${from.count}]`;
+    if (report?.failure !== undefined) {
+      lines.push(`${head}; could not restore the bindings from ${where}, so a clean ${runtime} started`);
+      lines.push(report.failure);
+    } else {
+      lines.push(`${head}; restored ${restored.length} ${restored.length === 1 ? "binding" : "bindings"} from ${where}${restored.length > 0 ? `: ${restored.join(", ")}` : ""}`);
+    }
+    // BUNK-043: the cell finished, but its post-cell checkpoint did not.
+    if (from.phase === "pre" && from.cellStatus === "ok" && from.count !== null) {
+      lines.push(`Cell [${from.count}] completed, but its post-cell checkpoint was not complete, so the state is from before cell [${from.count}].`);
+    }
+  }
+  if (lost.length > 0) {
+    const names = lost.map((l) => `${l.name} (${l.cell === null ? NO_ASSIGNING_CELL : `cell [${l.cell}]`})`);
+    lines.push(`Lost (re-run the cell that made them): ${names.join(", ")}`);
+  }
+  return {
+    text: lines.join("\n"),
+    metadata: {
+      cdp_kernel: {
+        state_reset: true,
+        reason,
+        runtime,
+        restored,
+        lost: lost.map((l) => ({ name: l.name, cell: l.cell })),
+        from,
+        ...(report?.failure === undefined ? {} : { failure: report.failure }),
+      },
+    },
+  };
+}
+
+const CellPhase = { Idle: "idle", PreCheckpoint: "pre-checkpoint", Eval: "eval", PostCheckpoint: "post-checkpoint" } as const;
+type CellPhaseName = typeof CellPhase[keyof typeof CellPhase];
+
+/** The parent header of late output from a cell no longer remembered: none, rather than the current cell's (BUNK-026). */
+const UNKNOWN_CELL_PARENT: JsonObject = {};
+/** The one seq of output with no cell, so consecutive chunks merge; real cell seqs start at 1. */
+const UNKNOWN_CELL_SEQ = 0;
+/** How many recent cells' parent headers are kept for their late output (BUNK-026). */
+export const LATE_PARENTS_KEEP = 64;
 
 /** The channels a frontend sends requests on. */
 export type ChannelName = "shell" | "control" | "stdin";
@@ -100,6 +175,8 @@ export interface KernelHost {
    * be logged: for opt-in crash reports (#422). Never a cell's error.
    */
   fault?(err: unknown, where: string): void;
+  /** BUNK-009: drops every checkpoint when the frontend restarts the kernel. */
+  discardCheckpoints?(): void;
   /** After shutdown_reply has gone out. */
   exit(): void;
 }
@@ -147,6 +224,8 @@ const NO_INPUT: InputAnswer = { value: null, interrupted: false };
 
 /** A shell message waiting its turn on the main shell or a subshell. */
 interface Queued extends Received {
+  /** Order in which the kernel read it from the channels (BUNK-034). */
+  seq: number;
   /** Queued behind a cell that failed: answered as aborted (#123). */
   abort: boolean;
 }
@@ -261,8 +340,23 @@ export class KernelCore {
   #running = 0;
   /** A cell is running: its parent header and allow_stdin hold until it ends (#417). */
   #cellRunning = false;
+  /** Requests in flight that evaluate in the target; their output is theirs, never late (BUNK-026). */
+  #evaluatingRequests = 0;
   /** stop_on_error (#123): the message being handled was queued behind a failed cell. */
   #aborting = false;
+  /** Shell messages read so far, nulls included (BUNK-034). */
+  #shellReceived = 0;
+  /** Main-shell executes read at or before this are aborted (BUNK-034). */
+  #abortThrough = 0;
+  #cellSeq = 0;
+  readonly #cellParents = new Map<number, { parent: JsonObject; executionCount: number | null }>();
+  /** Cells whose execute_reply is not sent yet: what their async context writes meanwhile is ordinary output (BUNK-026). */
+  readonly #unreplied = new Set<number>();
+  readonly #late = new LateOutput();
+  /** Non-silent executes in flight, whole request included: untagged output during one is that cell's (BUNK-026). */
+  #nonSilentExecutes = 0;
+  /** The parent header of the latest non-silent execute_request: where output with no cell is shown at once. */
+  #lastNonSilentParent: JsonObject | null = null;
   /** Messages without a subshell_id, in the order they came. */
   readonly #mainShell = new ShellQueue();
   /** Kernel subshells (JEP 91, #417): subshell_id -> its queue. */
@@ -278,6 +372,12 @@ export class KernelCore {
   // Open comms, for comm_info_request: comm_id -> target_name (#9).
   readonly #comms = new Map<string, string>();
   #shuttingDown = false;
+  /** BUNK-042: the stage of the cell being executed. */
+  #phase: CellPhaseName = CellPhase.Idle;
+  /** BUNK-042: an interrupt arrived while the pre-cell checkpoint was being taken. */
+  #interruptedBeforeRun = false;
+  /** BUNK-021: a runtime that restores state died; the next non-silent cell gets one notice. */
+  #resetPending: { reason: ExitReason } | null = null;
 
   constructor(host: KernelHost) {
     this.#host = host;
@@ -522,13 +622,29 @@ export class KernelCore {
 
   #targetEvents(): TargetEvents {
     return {
-      stream: (name, text) => this.#publish("stream", { name, text }),
+      stream: (name, text, owned) => {
+        if (owned === true || this.#nonSilentExecutes > 0 || this.#target?.holdsLateOutput !== true) {
+          this.#publish("stream", { name, text });
+          return;
+        }
+        // BUNK-026: no non-silent cell is running, so this output belongs to none of them.
+        this.#publish("stream", { name, text }, { parent: this.#lastNonSilentParent ?? UNKNOWN_CELL_PARENT });
+        this.#late.add(UNKNOWN_CELL_SEQ, UNKNOWN_CELL, name, text);
+      },
+      late: (cell, name, text) => {
+        const known = this.#cellParents.get(cell);
+        // An evicted cell gets an empty parent header, never the current cell's.
+        this.#publish("stream", { name, text }, { parent: known === undefined ? UNKNOWN_CELL_PARENT : known.parent });
+        if (!this.#unreplied.has(cell)) this.#holdLate(cell, name, text);
+      },
       message: (msg) =>
         void this.#onTargetMessage(msg).catch((err) => {
           this.#log(`error handling target message: ${err}`);
           this.#fault(err, "target message");
         }),
       exit: (code, note, reason = "exit") => {
+        // Captured before #target is dropped (re-review L5): node and deno never set #resetPending.
+        const restoresState = this.#target?.restoresState === true;
         this.#target = null;
         // What its cells declared died with it.
         this.#types?.reset();
@@ -545,12 +661,38 @@ export class KernelCore {
         if (!this.#shuttingDown) {
           const text = note ?? `[cdp-kernel] ${this.#runtime} exited (${code}); restarting on next cell`;
           // The metadata tells a frontend the runtime's state is gone, so it needn't match the text.
-          this.#publish("stream", { name: "stderr", text: `\n${text}\n` }, {
-            metadata: { cdp_kernel: { state_reset: true, reason, runtime: this.#runtime } },
-          });
+          // BUNK-021: a target that restores state announces the reset once, with the restore notice, not here.
+          const metadata = restoresState
+            ? { cdp_kernel: { runtime_exited: true, reason, runtime: this.#runtime } }
+            : { cdp_kernel: { state_reset: true, reason, runtime: this.#runtime } };
+          this.#publish("stream", { name: "stderr", text: `\n${text}\n` }, { metadata });
+          if (restoresState) this.#resetPending = { reason };
         }
       },
     };
+  }
+
+  #holdLate(cell: number, name: "stdout" | "stderr", text: string): void {
+    const known = this.#cellParents.get(cell);
+    this.#late.add(cell, known === undefined ? UNKNOWN_EARLIER_CELL : known.executionCount, name, text);
+  }
+
+  /** BUNK-026: tells the cell now starting what an earlier one wrote after it finished. */
+  #publishLate(): void {
+    const { blocks, dropped } = this.#late.take();
+    for (const block of blocks) {
+      if (block.executionCount === UNKNOWN_CELL) {
+        this.#publish("stream", { name: "stderr", text: `[cdp-kernel] output from an unknown cell:\n${block.text}` });
+        continue;
+      }
+      const which = block.executionCount === UNKNOWN_EARLIER_CELL
+        ? "an earlier cell"
+        : block.executionCount === null ? "a silent request" : `[${block.executionCount}]`;
+      this.#publish("stream", { name: "stderr", text: `[cdp-kernel] output from cell ${which} after it finished:\n${block.text}` });
+    }
+    if (dropped > 0) {
+      this.#publish("stream", { name: "stderr", text: `[cdp-kernel] ${dropped} more bytes of late output were dropped (limit ${LATE_OUTPUT_MAX_BYTES / 2 ** 20} MiB)\n` });
+    }
   }
 
   async #onTargetMessage(msg: TargetMessage): Promise<void> {
@@ -574,6 +716,7 @@ export class KernelCore {
   }
 
   async #interrupt(): Promise<void> {
+    if (this.#phase === CellPhase.PreCheckpoint) this.#interruptedBeforeRun = true;
     // A target blocked reading its prompt's answer can't run
     // terminateExecution, and would never answer it. Make the prompt throw
     // instead, which ends the cell (#121).
@@ -587,7 +730,8 @@ export class KernelCore {
       this.#interruptStart();
       return;
     }
-    if (!this.#target || this.#running === 0) return;
+    // BUNK-039: a target that can be busy with no cell running (Bun) gets the interrupt anyway.
+    if (!this.#target || (this.#running === 0 && this.#target.interruptsWhenIdle !== true)) return;
     this.#interrupting = true;
     try {
       await this.#target.interrupt();
@@ -647,11 +791,12 @@ export class KernelCore {
   async #readShell(): Promise<void> {
     while (!this.#shuttingDown) {
       const received = await this.#channels.recv("shell");
+      const seq = ++this.#shellReceived;
       // Malformed, or on ZeroMQ unsigned or forged: dropped, as in Deno.
       if (received === null) continue;
       const subshellId = received.msg.header.subshell_id;
       if (typeof subshellId !== "string") {
-        this.#mainShell.push({ ...received, abort: false });
+        this.#mainShell.push({ ...received, seq, abort: this.#abortsRequest(received.msg, seq) });
         continue;
       }
       const queue = this.#subshells.get(subshellId);
@@ -660,11 +805,16 @@ export class KernelCore {
       } else if (received.msg.header.msg_type === "execute_request") {
         // Cells share one target and one parent header, so a cell sent on
         // a subshell waits its turn on the main shell.
-        this.#mainShell.push({ ...received, abort: false });
+        this.#mainShell.push({ ...received, seq, abort: this.#abortsRequest(received.msg, seq) });
       } else {
-        queue.push({ ...received, abort: false });
+        queue.push({ ...received, seq, abort: false });
       }
     }
+  }
+
+  /** BUNK-034: a main-shell execute_request read before a stop_on_error failure was reported is aborted. */
+  #abortsRequest(msg: KernelMessage, seq: number): boolean {
+    return msg.header.msg_type === "execute_request" && seq <= this.#abortThrough;
   }
 
   /**
@@ -826,6 +976,7 @@ export class KernelCore {
         const restart = msg.content.restart === true;
         this.#reply(channel, peer, msg, "shutdown_reply", { status: "ok", restart });
         this.#shuttingDown = true;
+        this.#host.discardCheckpoints?.();
         this.#target?.kill();
         // Frontends spawn a fresh kernel even on restart; exit after the
         // reply has had a moment to flush (denoland/deno#20556).
@@ -839,7 +990,7 @@ export class KernelCore {
 
   async #handleShell(msg: KernelMessage, peer: string): Promise<void> {
     const type = msg.header.msg_type;
-    if (type === "execute_request") return this.#execute(msg, peer);
+    if (type === "execute_request") return this.#asEvaluatingRequest(() => this.#executeCounted(msg, peer));
     this.#status("busy", msg.header);
     try {
       switch (type) {
@@ -849,13 +1000,13 @@ export class KernelCore {
           this.#reply("shell", peer, msg, "kernel_info_reply", this.#kernelInfo());
           break;
         case "complete_request":
-          this.#reply("shell", peer, msg, "complete_reply", await this.#complete(msg));
+          this.#reply("shell", peer, msg, "complete_reply", await this.#asEvaluatingRequest(() => this.#complete(msg)));
           break;
         case "is_complete_request":
           this.#reply("shell", peer, msg, "is_complete_reply", checkIsComplete(String(msg.content.code ?? "")));
           break;
         case "inspect_request":
-          this.#reply("shell", peer, msg, "inspect_reply", await this.#inspect(msg));
+          this.#reply("shell", peer, msg, "inspect_reply", await this.#asEvaluatingRequest(() => this.#inspect(msg)));
           break;
         case "history_request":
           this.#reply("shell", peer, msg, "history_reply", { status: "ok", history: queryHistory(this.#history, msg.content) });
@@ -866,7 +1017,7 @@ export class KernelCore {
         case "comm_open":
         case "comm_msg":
         case "comm_close":
-          await this.#handleComm(msg);
+          await this.#asEvaluatingRequest(() => this.#handleComm(msg));
           break;
         case "shutdown_request":
         case "interrupt_request":
@@ -1040,7 +1191,7 @@ export class KernelCore {
     if (this.#cells.size > MAX_CELLS) this.#cells.delete(this.#cells.keys().next().value!);
   }
 
-  async #evaluateCell(target: KernelTarget, cell: CellRecord): Promise<EvaluateResult> {
+  async #evaluateCell(target: KernelTarget, cell: CellRecord, context: CellContext): Promise<EvaluateResult> {
     const code = cell.code;
     // Object-literal wrapping (Deno's evaluate_line_with_object_wrapping):
     // try `({ ... })` first and fall back to the code as written.
@@ -1058,13 +1209,14 @@ export class KernelCore {
     const wrapped = objectLiteralCandidate(code);
     if (wrapped !== null) {
       try {
-        const result = await target.evaluate(transform(wrapped));
-        if (!result.exceptionDetails) return result;
+        // BUNK-032: only a syntax error falls back; a runtime failure is the cell's.
+        const result = await target.evaluate(transform(wrapped), context);
+        if (result.exceptionDetails?.syntax !== true) return result;
       } catch (err) {
         if (!(err instanceof CellSyntaxError)) throw err;
       }
     }
-    return target.evaluate(transform(code));
+    return target.evaluate(transform(code), context);
   }
 
   /** execute_request's user_expressions, each as its value's MIME bundle or the error it threw (#340). */
@@ -1096,9 +1248,70 @@ export class KernelCore {
       }
       return { status: "ok", data: await target.format(result.result) as JsonObject, metadata: {} };
     } catch (err) {
-      const ename = err instanceof CellSyntaxError ? "SyntaxError" : err instanceof Interrupted ? "Interrupted" : "Error";
+      const ename = err instanceof CellSyntaxError ? "SyntaxError" : err instanceof Interrupted ? INTERRUPT_ENAME : "Error";
       const evalue = err instanceof Error ? err.message : String(err);
       return { status: "error", ename, evalue, traceback: [`${ename}: ${evalue}`] };
+    }
+  }
+
+  /** BUNK-026: while `run` is in flight, target output belongs to it, not to the late-output hold. */
+  async #asEvaluatingRequest<T>(run: () => Promise<T>): Promise<T> {
+    this.#evaluatingRequests++;
+    try {
+      return await run();
+    } finally {
+      this.#evaluatingRequests--;
+    }
+  }
+
+  #publishNotices(notices: CellNotice[], parent: JsonObject): void {
+    for (const notice of notices) {
+      this.#publish("stream", { name: "stderr", text: `${notice.text}\n` }, { parent, ...(notice.metadata ? { metadata: notice.metadata as JsonObject } : {}) });
+    }
+  }
+
+  /**
+   * BUNK-001, BUNK-004, BUNK-042: the pre-cell checkpoint, complete before the
+   * cell's code is sent. Interrupted and RuntimeExited end the cell like an
+   * eval failure; any other failure is logged and the cell runs unprotected.
+   */
+  async #beforeCell(target: KernelTarget, info: CellInfo): Promise<void> {
+    this.#phase = CellPhase.PreCheckpoint;
+    this.#interruptedBeforeRun = false;
+    try {
+      this.#publishNotices(await target.beforeCell!(info), this.#parent);
+    } catch (err) {
+      if (err instanceof Interrupted || err instanceof RuntimeExited) throw err;
+      this.#log(`pre-cell checkpoint failed: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      this.#phase = CellPhase.Eval;
+    }
+  }
+
+  /** BUNK-043: a failed post-cell checkpoint is logged; the cell's status stands. */
+  async #afterCell(target: KernelTarget, info: CellInfo, status: "ok" | "error"): Promise<CellNotice[]> {
+    this.#phase = CellPhase.PostCheckpoint;
+    try {
+      return await target.afterCell?.(info, status) ?? [];
+    } catch (err) {
+      this.#log(`post-cell checkpoint failed: ${err instanceof Error ? err.message : String(err)}`);
+      return [];
+    } finally {
+      this.#phase = CellPhase.Idle;
+    }
+  }
+
+  /** BUNK-026: a non-silent execute owns untagged output from before its pre-cell checkpoint to after its reply. */
+  async #executeCounted(msg: KernelMessage, peer: string): Promise<void> {
+    const nonSilent = msg.content.silent !== true;
+    if (nonSilent) {
+      this.#nonSilentExecutes++;
+      this.#lastNonSilentParent = msg.header;
+    }
+    try {
+      await this.#execute(msg, peer);
+    } finally {
+      if (nonSilent) this.#nonSilentExecutes--;
     }
   }
 
@@ -1118,6 +1331,11 @@ export class KernelCore {
       this.#history.push({ line: this.#executionCount, input: code });
     }
     const count = this.#executionCount;
+    const seq = ++this.#cellSeq;
+    const executionCount = silent || msg.content.store_history === false ? null : count;
+    this.#cellParents.set(seq, { parent, executionCount });
+    if (this.#cellParents.size > LATE_PARENTS_KEEP) this.#cellParents.delete(this.#cellParents.keys().next().value!);
+    this.#unreplied.add(seq);
     this.#parent = parent;
     this.#allowStdin = msg.content.allow_stdin === true;
     this.#status("busy", parent);
@@ -1128,26 +1346,44 @@ export class KernelCore {
       this.#publish("stream", { name: "stderr", text: `[cdp-kernel] ${this.#projectWarning}\n` });
       this.#projectWarning = null;
     }
+    if (!silent) this.#publishLate();
 
     let error: ErrorContent | null = null;
     let userExpressions: JsonObject = {};
     // nteract's structured traceback, sent as the error message's metadata (#322).
     let structured: JsonObject | null = null;
+    let target: KernelTarget | null = null;
+    // BUNK-001: only a cell with an execution count is checkpointed.
+    let checkpointCell: CellInfo | null = null;
+    // BUNK-042: false for a cell that never reached the runtime; it is not a failed cell.
+    let evaluated = false;
+    let afterNotices: CellNotice[] = [];
     this.#running++;
     this.#cellRunning = true;
     try {
-      const target = await this.#targetForCell();
+      target = await this.#targetForCell();
       if (target.notice !== undefined && this.#noticeShownFor !== target) {
         // Once per target, in the first cell it runs.
         this.#noticeShownFor = target;
         this.#publish("stream", { name: "stderr", text: `${target.notice}\n` });
       }
+      if (!silent && this.#resetPending !== null) {
+        const notice = restoreNotice(this.#runtime, this.#resetPending.reason, target.restored);
+        this.#resetPending = null;
+        this.#publishNotices([notice], parent);
+      }
       const cell: CellRecord = {
         code,
-        executionCount: silent || msg.content.store_history === false ? null : count,
+        executionCount,
         cellId: typeof msg.metadata.cellId === "string" ? msg.metadata.cellId : null,
       };
-      const result = await this.#evaluateCell(target, cell);
+      if (executionCount !== null && target.beforeCell !== undefined) {
+        checkpointCell = { seq, executionCount };
+        await this.#beforeCell(target, checkpointCell);
+        if (this.#interruptedBeforeRun) throw new Interrupted("interrupted before the cell ran");
+      }
+      evaluated = true;
+      const result = await this.#evaluateCell(target, cell, { cell: seq, executionCount });
       // It ran, so its declarations exist, even if it threw part way.
       this.#types?.addCell(code);
       if (result.exceptionDetails) {
@@ -1162,25 +1398,35 @@ export class KernelCore {
         };
         structured = this.#structuredTraceback(error, described.stack, result.exceptionDetails.stackTrace?.callFrames, cell);
       } else if (!silent && result.result.type !== "undefined") {
-        await target.broadcastResult(count, result.result);
+        const shown = await target.broadcastResult(count, result.result);
+        if (shown !== undefined && "error" in shown) error = { ename: shown.error.ename, evalue: shown.error.evalue, traceback: shown.error.traceback };
       }
       // As in ipykernel: only after a cell that succeeded (#340).
       if (!result.exceptionDetails) userExpressions = await this.#userExpressions(target, msg.content.user_expressions);
       await target.flush();
     } catch (err) {
       if (err instanceof CellSyntaxError) {
+        evaluated = false;
         // Deno reports these as an opaque "Execution failed".
         error = { ename: "SyntaxError", evalue: err.message, traceback: [`SyntaxError: ${err.message}`] };
+      } else if (err instanceof RuntimeExited) {
+        error = { ename: RUNTIME_EXITED_ENAME, evalue: err.message, traceback: [err.message] };
       } else if (err instanceof Interrupted) {
-        error = { ename: "Interrupted", evalue: "Execution interrupted", traceback: ["Execution interrupted"] };
+        error = { ename: INTERRUPT_ENAME, evalue: "Execution interrupted", traceback: ["Execution interrupted"] };
         await this.#target?.flush().catch(() => {});
       } else {
         const message = err instanceof Error ? err.message : String(err);
         error = { ename: "KernelError", evalue: message, traceback: [message] };
+        await this.#target?.flush().catch((flushErr) => this.#log(`flush after a failed cell: ${flushErr}`));
       }
     } finally {
       this.#running--;
       this.#cellRunning = false;
+      this.#phase = CellPhase.Idle;
+    }
+    // BUNK-002, BUNK-043: the cell keeps its status whatever happens to its post-cell checkpoint.
+    if (checkpointCell !== null && evaluated && target !== null && this.#target === target) {
+      afterNotices = await this.#afterCell(target, checkpointCell, error ? "error" : "ok");
     }
     // The result and error are shown: nothing refers to them any more (#286).
     await this.#target?.releaseResults?.();
@@ -1192,13 +1438,18 @@ export class KernelCore {
         // error. A macrotask first lets bytes already received be parsed.
         // Shell messages are queued as they're read, so by then each is.
         await new Promise((r) => setTimeout(r, 0));
+        this.#abortThrough = this.#shellReceived + this.#channels.shellQueued();
         for (const queued of this.#mainShell.items) queued.abort = true;
       }
       // With its parent: a subshell's comm handler may have taken #parent
       // since the cell ended (#417).
+      this.#unreplied.delete(seq);
       this.#publish("error", error, { parent, ...(structured ? { metadata: { [TRACEBACK_MIME]: structured } } : {}) });
+      this.#publishNotices(afterNotices, parent);
       this.#reply("shell", peer, msg, "execute_reply", { status: "error", execution_count: count, ...error });
     } else {
+      this.#unreplied.delete(seq);
+      this.#publishNotices(afterNotices, parent);
       this.#reply("shell", peer, msg, "execute_reply", {
         status: "ok",
         execution_count: count,

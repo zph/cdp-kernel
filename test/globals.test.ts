@@ -50,6 +50,8 @@ test("declared jupyter namespace matches the runtime namespace", () => {
     sql: true,
     chart: true,
     host: true,
+    rollback: true,
+    checkpoints: true,
   } satisfies Record<keyof JupyterNamespace, true>;
   const runtime = createJupyter({
     inspect: String,

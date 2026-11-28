@@ -12,7 +12,9 @@
 // Sources: arrays of row objects or arrays, Arrow tables (apache-arrow,
 // duckdb-wasm), Polars DataFrames and @duckdb/node-api results.
 //
-// No imports: this file must load in every target.
+// Imports only primordials.mjs, which loads in every target.
+
+import { Array, Date, JSON, Math, Number, Object, Set, String, TextEncoder } from "./primordials.mjs"; // BUNK-035
 
 export const TABLE_MIME = "application/vnd.dataresource+json";
 export const DEFAULT_LIMIT = 1000;

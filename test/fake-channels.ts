@@ -10,6 +10,8 @@ export class FakeChannels implements KernelChannels {
   readonly #queues = new Map<ChannelName, Received[]>();
   readonly #waiting = new Map<ChannelName, (received: Received) => void>();
   #onReply: () => void = () => {};
+  /** While set, shell messages wait here as if not yet read off the socket (BUNK-034). */
+  #shellPaused = false;
 
   /** Sends a request; returns its msg_id. `header` adds fields, e.g. a subshell_id. */
   push(channel: ChannelName, msgType: string, content: KernelMessage["content"] = {}, header: Record<string, unknown> = {}): string {
@@ -20,17 +22,32 @@ export class FakeChannels implements KernelChannels {
       content,
       buffers: [],
     };
-    const waiting = this.#waiting.get(channel);
-    this.#waiting.delete(channel);
+    const waiting = channel === "shell" && this.#shellPaused ? undefined : this.#waiting.get(channel);
+    if (waiting) this.#waiting.delete(channel);
     if (waiting) waiting({ peer: "p", msg });
     else this.#queues.set(channel, [...(this.#queues.get(channel) ?? []), { peer: "p", msg }]);
     return msg.header.msg_id;
   }
 
   recv(channel: ChannelName): Promise<Received | null> {
-    const queued = this.#queues.get(channel)?.shift();
+    const queued = channel === "shell" && this.#shellPaused ? undefined : this.#queues.get(channel)?.shift();
     if (queued) return Promise.resolve(queued);
     return new Promise((resolve) => this.#waiting.set(channel, resolve));
+  }
+
+  /** Holds later shell messages in the "socket": shellQueued() counts them, recv() doesn't see them. */
+  pauseShell(): void {
+    this.#shellPaused = true;
+  }
+
+  resumeShell(): void {
+    this.#shellPaused = false;
+    const waiting = this.#waiting.get("shell");
+    const queued = this.#queues.get("shell")?.shift();
+    if (waiting && queued) {
+      this.#waiting.delete("shell");
+      waiting(queued);
+    }
   }
 
   shellQueued(): number {

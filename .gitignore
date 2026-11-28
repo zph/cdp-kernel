@@ -13,3 +13,5 @@ docs/.vitepress/cache/
 # Python bytecode cache (test/e2e.py)
 __pycache__/
 *.pyc
+# Makefile check logs
+.logs/

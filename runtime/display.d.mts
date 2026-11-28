@@ -32,6 +32,57 @@ export interface DisplayHost {
   version?: () => string | undefined;
   /** The target's name and the runtime's version, or `""` for a version it can't tell. */
   runtime?: () => { name: string; version: string };
+  /** Bun only: asks the kernel host for a rollback or the list of checkpoints (BUNK-012, 016). */
+  checkpointCall?: (op: "rollback" | "list", options?: RollbackOptions) => Promise<unknown>;
+}
+
+/** Options for `jupyter.rollback`. */
+export interface RollbackOptions {
+  /** Restore the pre-cell checkpoint of this execution count, instead of the latest failed cell's. */
+  to?: number;
+  /** Bindings to leave exactly as they are, such as progress trackers. */
+  keep?: string[];
+}
+
+/** What `jupyter.rollback` changed. */
+export interface RollbackReport {
+  /** The checkpoint restored: the state before cell `count` ran. */
+  from: { count: number; phase: "pre" };
+  /** Every name written back, live references included. */
+  restored: string[];
+  /** Names added since the checkpoint, now deleted. */
+  removed: string[];
+  /** The restored names that are live references, not copies: mutations through them are not undone. */
+  referenceOnly: string[];
+  /** The names `keep` left alone. */
+  kept: string[];
+  /**
+   * Names that could not be restored, each left unchanged: a live reference that
+   * died with an earlier runtime, or a reference that is gone.
+   */
+  lost: string[];
+  /** The calling cell's declared names that were set to undefined. */
+  cleared: string[];
+  /** Names that could not be written back, with the real error text. */
+  blocked: { name: string; reason: string }[];
+}
+
+/** One kept checkpoint, as `jupyter.checkpoints` lists it, oldest first. */
+export interface CheckpointInfo {
+  /** The execution count of the cell the checkpoint was taken for. */
+  count: number;
+  phase: "pre" | "post";
+  /**
+   * Whether that cell failed: it threw, was killed by an interrupt while it
+   * ran, or its runtime died while it ran or during its pre-cell checkpoint.
+   * An interrupt before the cell started does not count.
+   */
+  failed: boolean;
+  names: string[];
+  /** Names held as live references: they survive only while the runtime does. */
+  referenceOnly: string[];
+  /** Bytes of the deep copies. */
+  bytes: number;
 }
 
 /** The MIME type of a named result: `{ name, value }`. */
@@ -512,11 +563,53 @@ export interface JupyterNamespace {
    * @see jupyter-api.md#other-notebooks-jupyter-host
    */
   host(options?: HostOptions): Promise<Host | null>;
+  /**
+   * Bun runtime only: put the bindings back as they were before a cell ran.
+   * By default the cell that failed most recently; the kernel keeps a
+   * checkpoint before and after each cell. Bindings added since are deleted,
+   * plain data is restored as a fresh copy, and anything that is not plain
+   * data (functions, class instances, Errors, Buffers) is reassigned as the
+   * same live object. The calling cell's own declared names are restored
+   * from the checkpoint or set to undefined (`cleared`). After a runtime
+   * death, deep copies of an earlier runtime's checkpoint are restored and
+   * its reference-only bindings are reported in `lost` and left unchanged.
+   * When the rollback succeeds, the calling cell's pre-cell checkpoint is
+   * replaced with the restored state, so a retry cell that starts with
+   * `await jupyter.rollback()` and fails again restores the same clean state
+   * (if the replacement fails, a stderr line says so and the rollback stands).
+   * The outside world is not rolled back.
+   *
+   * @param options `to` picks a cell by execution count; `keep` lists
+   *   bindings to leave unchanged.
+   * @throws When checkpoints are off, none is kept for that cell, or a
+   *   copy cannot be deserialized; nothing changes then, and passing
+   *   `keep: [...]` for that name is the escape.
+   * @example
+   * ```ts
+   * await jupyter.rollback({ keep: ["progress"] });
+   * ```
+   */
+  rollback(options?: RollbackOptions): Promise<RollbackReport>;
+  /**
+   * Bun runtime only: the kept checkpoints, oldest first, to pick the `to`
+   * of a `jupyter.rollback`.
+   *
+   * @example
+   * ```ts
+   * const kept = await jupyter.checkpoints();
+   * kept.filter((c) => c.failed).map((c) => c.count);
+   * ```
+   */
+  checkpoints(): Promise<CheckpointInfo[]>;
 }
 
 export interface Jupyter {
   namespace: JupyterNamespace;
-  broadcastResult(executionCount: number, result: unknown): Promise<void>;
+  broadcastResult(
+    executionCount: number,
+    result: unknown,
+    options?: { reportError?: boolean },
+  ): Promise<void | { error: { ename: string; evalue: string; traceback: string[] } }>;
   /** format without awaiting; a $display method's promise is returned as is. */
   formatNow(obj: unknown): unknown;
   confirm(message?: string): boolean;
@@ -545,3 +638,5 @@ export function escapeHTML(str: string): string;
 export function isJpg(obj: unknown): boolean;
 export function isPng(obj: unknown): boolean;
 export function createJupyter(host: DisplayHost): Jupyter;
+/** DENOC-010: `namespace` with `broadcast` returning a resolved Promise (the Bun compat `Deno.jupyter`). */
+export function denoJupyterNamespace(namespace: JupyterNamespace): Omit<JupyterNamespace, "broadcast"> & { broadcast(...args: Parameters<JupyterNamespace["broadcast"]>): Promise<void> };

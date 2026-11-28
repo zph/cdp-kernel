@@ -7,12 +7,13 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import process from "node:process";
 import { type RuntimeName, Target } from "./target.ts";
-import { BunTarget } from "./bun-target.ts";
+import { type BunCompatOptions, BunTarget } from "./bun-target.ts";
+import { CheckpointStore } from "./checkpoints.ts";
 import { Debugger } from "./debugger.ts";
 import { WorkerdTarget } from "./workerd-target.ts";
 import { launchCelld } from "./celld-target.ts";
 import type { TypeStripper, TypeStripperName } from "./transform.ts";
-import { type DenoProject, loadDenoProject } from "./deno-config.ts";
+import { DENO_CONFIG_REJECTION, DENO_CONFIG_STATE, type DenoProject, denoConfigStatus } from "./deno-config.ts";
 import { LanguageService, type WorkerOptions } from "./language-service.ts";
 import { findTypeScript } from "./typescript-package.ts";
 import { findWranglerConfig } from "./workers-project.ts";
@@ -116,7 +117,8 @@ function languageServiceOptions(
     case "deno":
       return { ...base, npmCache: null, deno: { config: project?.configPath ?? null }, denoTypes: true };
     case "bun":
-      return { ...base, npmCache: "bun", typePackages: [{ name: "@types/bun", range: "1" }] };
+      // DENOC-008: the compat `Deno` global is declared `any` for the same reason as Node's (#514).
+      return { ...base, npmCache: "bun", typePackages: [{ name: "@types/bun", range: "1" }], untypedGlobals: denoCompat ? ["Deno"] : [] };
     case "workerd":
     case "celld": {
       // A Workers project's own types (`wrangler types`) know its bindings.
@@ -145,6 +147,32 @@ export function languageVersion(notebookDir: string, service: LanguageService | 
  * runtime launched as a child process. The message handling is
  * KernelCore's (src/kernel-core.ts); this is its Node wiring.
  */
+/** DENOC-003: why a project config that exists is not used; the Bun compat runtime then fails every remote import. */
+export interface ConfigError {
+  path: string;
+  reason: string;
+}
+
+/**
+ * The Deno project a Deno target or the Bun compat target runs in (#13). A broken deno.json mustn't stop the kernel:
+ * it runs as in a plain directory and says why in the first cell (`warning`). DENOC-003: on the Bun compat target a
+ * config that exists but is rejected (unparseable, or in an untrusted directory) is reported as `configError`.
+ */
+export function denoProjectFor(
+  runtime: RuntimeName,
+  denoCompat: boolean,
+  notebookDir: string,
+): { project: DenoProject | null; warning: string | null; configError?: ConfigError } {
+  const bunCompat = runtime === "bun" && denoCompat;
+  if (runtime !== "deno" && !bunCompat) return { project: null, warning: null };
+  const status = denoConfigStatus(notebookDir);
+  if (status.state === DENO_CONFIG_STATE.usable) return { project: status.project, warning: null };
+  if (status.state === DENO_CONFIG_STATE.none) return { project: null, warning: null };
+  const warning =
+    status.cause === DENO_CONFIG_REJECTION.unreadable ? `cannot read Deno config ${status.path}: ${status.reason}; running without the project config` : null;
+  return { project: null, warning, configError: bunCompat ? { path: status.path, reason: status.reason } : undefined };
+}
+
 export class Kernel {
   readonly #core: KernelCore;
 
@@ -159,25 +187,21 @@ export class Kernel {
       typeStrip?: TypeStripperName | TypeStripper;
       /** Typed completion from TypeScript's language service; on by default (#273). */
       languageService?: boolean;
+      /** BUNK-008: checkpoints and rollback on the Bun target; on by default. */
+      checkpoints?: boolean;
+      /** DENOC-022: run a Bun other than the tested one (Bun compat only). */
+      allowUntestedBun?: boolean;
+      /** N16: a test-only hooks module under the package's test/ (Bun compat only); already checked by main. */
+      denoTestHooks?: string;
     } = {},
   ) {
     const notebookDir = options.notebookDir ?? process.cwd();
-    let warning: string | null = null;
-    let project: DenoProject | null = null;
-    // A Deno target in a Deno project uses its config (#13).
-    if (runtime === "deno") {
-      try {
-        project = loadDenoProject(notebookDir);
-      } catch (err) {
-        // A broken deno.json mustn't stop the kernel: run as in a plain
-        // directory and say why in the first cell.
-        const reason = err instanceof Error ? err.message : String(err);
-        warning = `${reason}; running without the project config`;
-        log(warning);
-      }
-    }
     const denoCompat = options.denoCompat ?? false;
+    const { project, warning, configError } = denoProjectFor(runtime, denoCompat, notebookDir);
+    if (warning !== null) log(warning);
     const usage = new UsageMeter();
+    // One store per kernel process, Bun only: a restart is a new process (BUNK-009).
+    const checkpoints = runtime === "bun" && options.checkpoints !== false ? new CheckpointStore() : undefined;
     // Opt-in reports of the kernel's own faults (#422): null, and nothing
     // installed, unless CDP_KERNEL_CRASH_REPORTS=1.
     const reporter = crashReporter({ target: runtime });
@@ -196,7 +220,12 @@ export class Kernel {
       },
       channels: new ZmqChannels(conn, log),
       launchTarget(events) {
-        if (runtime === "bun") return BunTarget.launch(events);
+        if (runtime === "bun") {
+          const compat: BunCompatOptions | undefined = denoCompat
+            ? { configPath: project?.configPath ?? null, configError, allowUntestedBun: options.allowUntestedBun, testHooks: options.denoTestHooks }
+            : undefined;
+          return BunTarget.launch(events, { checkpoints, compat });
+        }
         if (runtime === "workerd") return WorkerdTarget.launch(events);
         if (runtime === "celld") return launchCelld(events);
         return Target.launch(runtime, events, { denoCompat, denoConfig: project?.configPath });
@@ -211,6 +240,7 @@ export class Kernel {
       usage: (target) => usage.reply(target),
       readSource,
       kernelFiles: kernelFiles(),
+      discardCheckpoints: checkpoints ? () => checkpoints.clear() : undefined,
       log,
       fault: reporter ? (err, where) => void reporter.report(err, where) : undefined,
       exit: () => process.exit(0),

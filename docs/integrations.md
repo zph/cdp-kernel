@@ -111,7 +111,7 @@ the inspector:
 | Cells run by | `Runtime.evaluate` with `replMode` | Indirect `eval` of global code | `UnsafeEval` (workerd) or `eval` (celld) of global code |
 | Output | Pipes, messages as records on stdout, ordered by barrier markers | Pipes + fd 3, ordered by barrier markers | All on the session, already in order |
 | Imports resolved by | Node resolve hooks / Deno's loader | `bootstrap.mjs`, with `bun add` | The host, which bundles them with esbuild |
-| Interrupt | `Runtime.terminateExecution`; state kept | Ping, else kill and restart | Ping, else kill and restart |
+| Interrupt | `Runtime.terminateExecution`; state kept | Ping, else kill and restart with state restored from a checkpoint | Ping, else kill and restart |
 | `prompt()` | Yes, over stdin | Yes, over stdin | Returns `null` |
 | Debugger | Yes | No | No |
 
@@ -209,7 +209,7 @@ Jupyter interrupts with an `interrupt_request` on the control socket
 (kernelspecs set `interrupt_mode: "message"`). How the host stops the cell
 depends on the channel:
 
-![The frontend's interrupt_request arrives on the control socket. On Node and Deno the host resumes a paused debugger, sends Runtime.terminateExecution on a second CDP session and abandons the pending evaluate, keeping state. On Bun, workerd and celld the host pings the target: a waiting cell answers within 500 ms, so its request is abandoned and state kept; a busy cell can't, so the runtime is killed and restarts on the next cell without the earlier state.](images/integrations/interrupt.svg)
+![The frontend's interrupt_request arrives on the control socket. On Node and Deno the host resumes a paused debugger, sends Runtime.terminateExecution on a second CDP session and abandons the pending evaluate, keeping state. On Bun, workerd and celld the host pings the target: a waiting cell answers within 500 ms, so its request is abandoned and state kept; a busy cell can't, so the runtime is killed and restarts on the next cell. On workerd and celld the earlier state is gone; on Bun it is restored from a checkpoint.](images/integrations/interrupt.svg)
 
 On Node and Deno, a cell starts with `await __cdpk.tick()`, one macrotask.
 Without it, a busy loop would run inside the inspector's dispatch of
@@ -248,6 +248,10 @@ message also carries metadata, so a frontend need not match the text:
 couldn't be interrupted in place (Bun, workerd, celld and the browser
 Worker), and `"exit"` for any other end: a crash, `process.exit()`, or a
 message the kernel couldn't parse. `runtime` is the kernel's runtime name.
-An interrupt that a waiting cell answers in place keeps the target and
-publishes no such metadata. No message type is added, and Jupyter clients
+On Bun, whose state is restored, the exit note carries
+`{ "runtime_exited": true, "reason", "runtime" }` instead, and the first
+non-silent cell after the restart gets a stderr notice whose metadata is
+`{ "state_reset": true, "reason", "runtime", "restored": [...], "lost": [...] }`
+([Bun](integration-bun.md#when-bun-stops)). An interrupt that a waiting cell
+answers in place keeps the target and publishes no such metadata. No message type is added, and Jupyter clients
 that don't know the metadata ignore it.

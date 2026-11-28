@@ -42,7 +42,10 @@ export function dependencyCutoff(releaseDate: string = RELEASE_DATE): string {
 export const RUNTIME_FILES = [
   "bootstrap.mjs",
   "bun-channel.mjs",
+  "checkpoint.mjs",
   "evaluator.mjs",
+  "frames.mjs",
+  "primordials.mjs",
   "introspect.mjs",
   "workerd-worker.mjs",
   "display.mjs",
@@ -55,6 +58,15 @@ export const RUNTIME_FILES = [
   "chart.mjs",
   "node-hooks.mjs",
   "deno-compat.mjs",
+  "deno-command.mjs",
+  "deno-errors.mjs",
+  "deno-import-map.mjs",
+  "deno-lock.mjs",
+  "deno-jsr.mjs",
+  "deno-remote.mjs",
+  "deno-loader.mjs",
+  "bunfig-empty.toml",
+  "deno-members.mjs",
   "node-modules-resolve.mjs",
 ] as const;
 

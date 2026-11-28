@@ -1,0 +1,7 @@
+- BUNK-010: named after a test, outside it.
+- BUNK-011: named in a block after a regex .test( call.
+- BUNK-012: named in a skipped test.
+- BUNK-013: named in a todo test.
+- BUNK-014: named in a describe after a test.
+- BUNK-015: named in a real test.
+- BUNK-016: named in a class after a test.

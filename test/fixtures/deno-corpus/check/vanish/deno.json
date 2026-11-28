@@ -1,0 +1,5 @@
+{
+  "imports": {
+    "fx/": "https://fx.test/"
+  }
+}

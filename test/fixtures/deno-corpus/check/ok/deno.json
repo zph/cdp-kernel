@@ -1,0 +1,7 @@
+{
+  "imports": {
+    "fx/": "https://fx.test/",
+    "pkg": "jsr:@fx/pkg@^1",
+    "np": "npm:fx-np@1.0.0"
+  }
+}

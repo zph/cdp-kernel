@@ -14,14 +14,20 @@ const site = "https://cdp-kernel.org";
 const docsDir = path.resolve(import.meta.dirname, "..");
 const repoDir = path.resolve(docsDir, "..");
 
+// Engineering specs and the implementation log are for contributors, and their
+// type signatures don't render as VitePress pages; they stay on GitHub.
+const unpublished = ["specs/**", "IMPLEMENTATION.md"];
+const isUnpublished = (abs: string) =>
+  abs.startsWith(path.join(docsDir, "specs") + path.sep) || abs === path.join(docsDir, "IMPLEMENTATION.md");
+
 // Pages link to each other as `install.md`, which VitePress resolves. Links
-// to anything else (probes/, src/) point at files VitePress doesn't publish,
-// so send them to GitHub.
+// to anything else (probes/, src/, the unpublished pages) point at files
+// VitePress doesn't publish, so send them to GitHub.
 function externalHref(href: string, page: string): string | undefined {
   if (/^[a-z][a-z0-9+.-]*:|^#|^\//i.test(href)) return;
   const [target, hash = ""] = href.split(/(?=#)/);
   const abs = path.resolve(path.dirname(page), target);
-  if (abs.startsWith(docsDir + path.sep) && abs.endsWith(".md")) return;
+  if (abs.startsWith(docsDir + path.sep) && abs.endsWith(".md") && !isUnpublished(abs)) return;
   const rel = path.relative(repoDir, abs).split(path.sep).join("/");
   return `${repo}/${target.endsWith("/") ? "tree" : "blob"}/main/${rel}${hash}`;
 }
@@ -32,6 +38,7 @@ export default defineConfig({
   base: "/docs/",
   cleanUrls: true,
   rewrites: { "README.md": "index.md" },
+  srcExclude: unpublished,
   sitemap: { hostname: `${site}/docs/` },
   markdown: {
     config(md) {

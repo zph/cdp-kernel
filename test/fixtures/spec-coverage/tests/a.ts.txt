@@ -1,0 +1,5 @@
+// BUNK-001 named in a header comment belongs to no test.
+test("BUNK-001 is named in the title", () => {});
+it("covers the second", () => {
+  // BUNK-002
+});

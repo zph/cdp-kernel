@@ -82,6 +82,18 @@ jobs:
         with:
           node-version: ${{ matrix.node }}
           cache: npm
+      # The differential tests' oracle: a pinned Deno kept apart from the
+      # matrix Deno set up below (DENOC-018, scripts/deno-oracle.mjs).
+      - if: needs.changes.outputs.code != 'false'
+        uses: denoland/setup-deno@22d081ff2d3a40755e97629de92e3bcbfa7cf2ed # v2.0.5
+        with:
+          deno-version: v2.1.10
+      - if: needs.changes.outputs.code != 'false'
+        name: oracle Deno
+        run: |
+          mkdir -p "$RUNNER_TEMP/deno-oracle"
+          cp "$(command -v deno)" "$RUNNER_TEMP/deno-oracle/deno"
+          echo "DENO_ORACLE=$RUNNER_TEMP/deno-oracle/deno" >> "$GITHUB_ENV"
       - if: needs.changes.outputs.code != 'false'
         uses: denoland/setup-deno@22d081ff2d3a40755e97629de92e3bcbfa7cf2ed # v2.0.5
         with:
@@ -91,7 +103,7 @@ jobs:
       - if: needs.changes.outputs.code != 'false'
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
-          bun-version: 1.4.x # docs/install.md names the tested Bun
+          bun-version: 1.4.5 # = Makefile BUN_VERSION = src/bun-version.ts (DENOC-022)
       # celld isn't on npm: the pinned release, checked against its
       # SHA-256, into ~/.local/bin, where the kernel looks first (#25).
       - if: needs.changes.outputs.code != 'false'
@@ -207,7 +219,7 @@ jobs:
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
-          bun-version: 1.4.x # docs/install.md names the tested Bun
+          bun-version: 1.4.5 # = Makefile BUN_VERSION = src/bun-version.ts (DENOC-022)
       # celld isn't on npm: the pinned release, checked against its
       # SHA-256, into ~/.local/bin, where the kernel looks first (#25).
       - name: celld

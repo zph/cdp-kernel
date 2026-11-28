@@ -27,7 +27,7 @@
   "publish": {
     // runtime/*.mjs are loaded by the target runtime, not imported; a JSR
     // install copies them into a local cache (src/package.ts runtimeDir).
-    "include": ["src/", "runtime/*.mjs", "runtime/*.d.mts", "README.md", "LICENSE", "THIRD-PARTY-NOTICES"],
+    "include": ["src/", "runtime/*.mjs", "runtime/*.d.mts", "runtime/*.toml", "README.md", "LICENSE", "THIRD-PARTY-NOTICES"],
     "exclude": ["src/globals.ts", "src/globals-deno-compat.ts"]
   }
 }

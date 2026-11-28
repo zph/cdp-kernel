@@ -170,7 +170,7 @@ function install(env) {
       return JSON.stringify({ name: "Error", message: inspect(value), stack: "" });
     },
   };
-  Object.defineProperty(globalThis, "__cdpk", { enumerable: false });
+  Object.defineProperty(globalThis, "__cdpk", { enumerable: false, writable: false, configurable: false });
   globalThis.jupyter = jupyter.namespace;
   globalThis.prompt = jupyter.prompt;
   globalThis.confirm = jupyter.confirm;

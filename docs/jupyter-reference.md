@@ -72,6 +72,13 @@ reference](widgets-reference.md).
 | [`jupyter.version`](#jupyter-version) | The version of cdp-kernel running this cell, as `cdp-kernel version` prints it. |
 | [`jupyter.runtime`](#jupyter-runtime) | The target the cell runs on and that runtime's version: a frozen `{ name, version }`. |
 
+**Checkpoints (Bun)**
+
+| Member | What it does |
+| --- | --- |
+| [`jupyter.rollback(options?)`](#jupyter-rollback-options) | Bun runtime only: put the bindings back as they were before a cell ran. |
+| [`jupyter.checkpoints()`](#jupyter-checkpoints) | Bun runtime only: the kept checkpoints, oldest first, to pick the `to` of a `jupyter.rollback`. |
+
 ## `jupyter`
 
 The `jupyter` global: how values appear in the notebook. The same object
@@ -610,6 +617,55 @@ if (host) {
 ```
 
 Guide: [The `jupyter` namespace](jupyter-api.md#other-notebooks-jupyter-host)
+
+### `jupyter.rollback(options?)`
+
+```ts
+rollback(options?: RollbackOptions): Promise<RollbackReport>;
+```
+
+Bun runtime only: put the bindings back as they were before a cell ran.
+By default the cell that failed most recently; the kernel keeps a
+checkpoint before and after each cell. Bindings added since are deleted,
+plain data is restored as a fresh copy, and anything that is not plain
+data (functions, class instances, Errors, Buffers) is reassigned as the
+same live object. The calling cell's own declared names are restored
+from the checkpoint or set to undefined (`cleared`). After a runtime
+death, deep copies of an earlier runtime's checkpoint are restored and
+its reference-only bindings are reported in `lost` and left unchanged.
+When the rollback succeeds, the calling cell's pre-cell checkpoint is
+replaced with the restored state, so a retry cell that starts with
+`await jupyter.rollback()` and fails again restores the same clean state
+(if the replacement fails, a stderr line says so and the rollback stands).
+The outside world is not rolled back.
+
+| Parameter | Type | Required | Description |
+| --- | --- | --- | --- |
+| `options` | `RollbackOptions` | no | `to` picks a cell by execution count; `keep` lists bindings to leave unchanged. |
+
+**Returns** `Promise<RollbackReport>`
+
+**Throws** `Error`: When checkpoints are off, none is kept for that cell, or a copy cannot be deserialized; nothing changes then, and passing `keep: [...]` for that name is the escape.
+
+```ts
+await jupyter.rollback({ keep: ["progress"] });
+```
+
+### `jupyter.checkpoints()`
+
+```ts
+checkpoints(): Promise<CheckpointInfo[]>;
+```
+
+Bun runtime only: the kept checkpoints, oldest first, to pick the `to`
+of a `jupyter.rollback`.
+
+**Returns** `Promise<CheckpointInfo[]>`
+
+```ts
+const kept = await jupyter.checkpoints();
+kept.filter((c) => c.failed).map((c) => c.count);
+```
 
 ## `Sql`
 

@@ -15,6 +15,7 @@
 // No static imports beyond table.mjs: this file must load in every target.
 
 import { fieldsOf, tableBundle, tableSource, timeText, uniqueNames } from "./table.mjs";
+import { Array, Date, Error, JSON, Number, Object, Promise, String, Symbol, URL, Uint8Array, btoa, process } from "./primordials.mjs"; // BUNK-035
 
 export { timeText, uniqueNames };
 
@@ -348,7 +349,7 @@ function inWorker() {
 
 function hasNativeRuntime() {
   return typeof globalThis.Deno?.version?.deno === "string" || typeof globalThis.Bun?.version === "string" ||
-    typeof globalThis.process?.versions?.node === "string" && !inWorker();
+    typeof process?.versions?.node === "string" && !inWorker();
 }
 
 async function defaultEngine(importModule, mapped) {

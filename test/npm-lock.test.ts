@@ -12,6 +12,7 @@ import {
   ensureInstalled,
   ensureInstalledAsync,
   findLockFile,
+  installCommand,
   type InstallRunner,
   LOCK_FILE,
   readLock,
@@ -400,4 +401,31 @@ test("recording takes over a lockfile lock whose holder has died (#537)", (t) =>
   ensureInstalled({ name: "is-odd", range: "^3" }, "npm", { lockFile, run: fakeInstaller("3.0.1") });
   assert.deepEqual(readLock(lockFile).packages, { "is-odd@^3": "3.0.1" });
   assert.ok(!existsSync(lockDir));
+});
+
+const IGNORE_SCRIPTS = "--ignore-scripts";
+
+test("DENOC-005 ignoreScripts only when asked", async (t) => {
+  for (const installer of ["npm", "bun"] as const) {
+    assert.ok(!installCommand(installer, "cdpk-x", "is-odd", "3.0.1").args.includes(IGNORE_SCRIPTS), `${installer}: default install is unchanged`);
+    assert.ok(!installCommand(installer, "cdpk-x", "is-odd", "3.0.1", {}).args.includes(IGNORE_SCRIPTS), `${installer}: empty options`);
+    assert.ok(!installCommand(installer, "cdpk-x", "is-odd", "3.0.1", { ignoreScripts: false }).args.includes(IGNORE_SCRIPTS), `${installer}: false`);
+    assert.ok(installCommand(installer, "cdpk-x", "is-odd", "3.0.1", { ignoreScripts: true }).args.includes(IGNORE_SCRIPTS), `${installer}: asked`);
+  }
+  const dir = scratch(t);
+  useCache(t, dir);
+  const seen: string[][] = [];
+  const run: InstallRunner = (cmd, args, cwd, env) => {
+    seen.push(args);
+    return fakeInstaller("3.0.1")(cmd, args, cwd, env);
+  };
+  ensureInstalled({ name: "is-odd", range: "3.0.1" }, "npm", { run });
+  ensureInstalled({ name: "is-even", range: "1.0.0" }, "npm", { run, ignoreScripts: true });
+  await ensureInstalledAsync({ name: "left-pad", range: "1.3.0" }, "npm", { run });
+  await ensureInstalledAsync({ name: "is-number", range: "7.0.0" }, "npm", { run, ignoreScripts: true });
+  assert.deepEqual(
+    seen.map((args) => args.includes(IGNORE_SCRIPTS)),
+    [false, true, false, true],
+    "only the installs that asked pass --ignore-scripts",
+  );
 });

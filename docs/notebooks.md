@@ -41,7 +41,8 @@ packages from the notebook's `node_modules`, `node:` builtins, and
   [Deno project](#deno-projects).
 - On Bun they install with `bun add` into `~/.cache/cdp-kernel/bun`. Other
   bare imports resolve from the notebook's directory, so without a
-  `node_modules` there, Bun auto-installs them.
+  `node_modules` there, the import fails: the kernel starts Bun with
+  `--no-install`.
 - On workerd, the host bundles every import other than a builtin
   (`node:`, `cloudflare:`) with esbuild, using Workers' resolution
   conditions, and sends it with the cell. `npm:` and `jsr:` install into

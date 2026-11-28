@@ -10,13 +10,77 @@
 // Plain JavaScript on purpose: the same file must load unmodified in Node,
 // Deno and Bun.
 
+import { AsyncLocalStorage } from "node:async_hooks";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { createJupyter } from "./display.mjs";
+import { createJupyter, denoJupyterNamespace } from "./display.mjs";
 import { describeValue, inspectPath, resolvePath } from "./introspect.mjs";
+import { STDERR_FD, STDOUT_FD } from "./bun-channel.mjs";
+import { Array, Atomics, Buffer, Error, Int32Array, JSON, Math, Number, Object, Promise, SharedArrayBuffer, String, TextDecoder, URL, Uint8Array, setImmediate, setTimeout, atob, btoa, process } from "./primordials.mjs"; // BUNK-035
+
+// DENOC-020, N11: the host's settings for the Deno-compatible Bun runtime arrive as one argv value. They are
+// read and removed first, so process.argv is [execPath, bootstrapPath] for the rest of the runtime's life.
+const CDPK_CONFIG_ARG = "--cdpk-config";
+const cdpkConfig = takeCdpkConfig();
+function takeCdpkConfig() {
+  const at = process.argv.indexOf(CDPK_CONFIG_ARG);
+  if (at === -1) return null;
+  const value = process.argv[at + 1];
+  if (value === undefined) throw new Error(`${CDPK_CONFIG_ARG} needs a value`);
+  process.argv.splice(at, 2);
+  return JSON.parse(Buffer.from(value, "base64url").toString("utf8"));
+}
 
 const isDeno = typeof globalThis.Deno?.version?.deno === "string";
 const isBun = typeof globalThis.Bun?.version === "string";
 const ENC = new TextEncoder();
+// Captured at load: a cell can patch Bun's and node:fs's members (BUNK-035).
+const bunVersion = isBun ? Bun.version : null;
+const bunResolveSync = isBun ? Bun.resolveSync.bind(Bun) : null;
+/** BUNK-035: the most characters of text in one fd 3 stream frame, so no frame passes the host's line limit. */
+const STREAM_FRAME_MAX_CHARS = 2 ** 20;
+const HIGH_SURROGATE_MIN = 0xd800;
+const HIGH_SURROGATE_MAX = 0xdbff;
+const HASH_RADIX = 16;
+const SECOND_HASH_SEED = 0x9e3779b1;
+/** The `(a/b, c/d){` that opens the property list in bun:jsc describe() of an object; `{}` right after means no named property. */
+const DESCRIBE_PROPERTY_LIST = /\(\d+\/\d+, \d+\/\d+\)\{/;
+const DESCRIBE_EMPTY_LIST_END = "}";
+
+/** Fails closed: a describe() text of an unknown format counts as having named properties (BUNK-007). */
+function describeHasNamedProperties(text) {
+  const match = DESCRIBE_PROPERTY_LIST.exec(text);
+  return match === null || text[match.index + match[0].length] !== DESCRIBE_EMPTY_LIST_END;
+}
+/** Tests only (host `restore` op): die, or never answer, before restoring. */
+const TEST_HOOK_EXIT = "exit";
+const TEST_HOOK_HANG = "hang";
+/** Tests only (host `checkpoint` op): the first runtime-side step after ckptStart. */
+const CHECKPOINT_EXIT_CODE = 1;
+// BUNK-018: exit code when Bun's runtime fails before it is ready.
+const STARTUP_FAILURE_EXIT_CODE = 70;
+
+// Bun's fd 3 writer (null until the channel starts), the marker nonce the host
+// sends in `hello` (BUNK-027), and the messages sent before it (queued, so no
+// marker goes out without a nonce). Declared before platform() below, which can
+// already run console.log through emitStream.
+let channelWrite = null;
+let runtimeReady = false; // set once the Bun channel has sent `ready`; before that an error is a failed start
+let writeAllFd = null; // bun-channel.mjs's writeAll, once syncBunOutput has loaded it
+let markerNonce = null;
+const queuedBodies = [];
+const STREAM_NAMES = ["stdout", "stderr"];
+// BUNK-025/028: one decoder per stream holds the start of a character split across writes. `owner` is the
+// cell token that wrote the held bytes, so a character split across a cell boundary goes to its writer.
+const streamDecoders = {
+  stdout: { decoder: new TextDecoder("utf-8"), owner: undefined },
+  stderr: { decoder: new TextDecoder("utf-8"), owner: undefined },
+};
+// BUNK-030/031/038: which cell's code is running (an AsyncLocalStorage store is that cell's token), the
+// token of the cell the host awaits, and the last cell that ran, for errors with no context.
+const cellContext = new AsyncLocalStorage();
+let activeToken = null;
+let lastCell;
+let failActiveCell = null;
 
 const cwd = isDeno ? Deno.cwd() : process.cwd();
 // pathToFileURL, not string concatenation: a directory name containing
@@ -47,7 +111,9 @@ function base64(bytes) {
 let barrierSeq = 0;
 function barrier(gated = false) {
   const n = ++barrierSeq;
-  const marker = `\x1b[cdpk:${n}${gated ? "m" : ""}]\x1b`;
+  const marker = markerNonce === null
+    ? `\x1b[cdpk:${n}${gated ? "m" : ""}]\x1b`
+    : `\x1b[cdpk:${markerNonce}:${n}${gated ? "m" : ""}]\x1b`;
   writeOut(marker);
   writeErr(marker);
   return n;
@@ -63,17 +129,87 @@ function sendRecord(text) {
   text = String(text);
   if (attached && !text.includes("\x1b")) writeOut(`\x1b[cdpk:<${text}\x1b]`);
 }
-if (!isBun) globalThis.__cdpk_send = sendRecord;
+Object.defineProperty(globalThis, "__cdpk_send", { value: isBun ? filteredSend : sendRecord, enumerable: false, writable: true, configurable: true });
+
+// BUNK-027: the nonce on each barrier-carrying frame tells the host the runtime sent it.
+function sendBunBody(body) {
+  channelWrite(`{"barrier":${barrier(true)},"nonce":"${markerNonce}",${body.slice(1)}`);
+}
+
+// BUNK-027: until the host's hello sets the nonce, a message waits here. Only
+// the first hello counts. Reached through createHandler's private shim, never
+// through globalThis.__cdpk on Bun.
+function hello(nonce) {
+  if (markerNonce !== null) return;
+  markerNonce = String(nonce);
+  for (const body of queuedBodies.splice(0)) sendBunBody(body);
+}
+
+// BUNK-028: pieces, not one frame, so a huge write stays under the host's line limit.
+function sendStreamText(name, text, lateCell, owned = false) {
+  for (let at = 0; at < text.length;) {
+    let end = Math.min(at + STREAM_FRAME_MAX_CHARS, text.length);
+    const last = text.charCodeAt(end - 1);
+    // Keep a surrogate pair whole: a lone half would not survive the JSON round trip as text.
+    if (end < text.length && last >= HIGH_SURROGATE_MIN && last <= HIGH_SURROGATE_MAX) end--;
+    const piece = text.slice(at, end);
+    send(lateCell === undefined ? { kind: "stream", name, text: piece, ...(owned ? { owned: true } : {}) } : { kind: "late", cell: lateCell, name, text: piece });
+    at = end;
+  }
+}
+
+// BUNK-026: text from a cell that is not the active one is late output, named for its cell.
+function sendOwnedText(name, text, token) {
+  if (text === "") return;
+  if (token !== undefined && token !== activeToken) sendStreamText(name, text, token.cell);
+  else sendStreamText(name, text, undefined, token !== undefined);
+}
+
+function emitStream(name, chunk, encoding) {
+  const bytes = typeof chunk === "string" ? Buffer.from(chunk, encoding) : chunk;
+  if (channelWrite === null) {
+    writeAllFd(name === "stdout" ? STDOUT_FD : STDERR_FD, bytes);
+    return;
+  }
+  const held = streamDecoders[name];
+  const token = cellContext.getStore();
+  if (held.owner !== token) {
+    // A sequence the previous writer left unfinished is emitted (as U+FFFD) for that writer.
+    sendOwnedText(name, held.decoder.decode(), held.owner);
+    held.owner = token;
+  }
+  sendOwnedText(name, held.decoder.decode(bytes, { stream: true }), token);
+}
+
+// Cells reach the channel only through this filter (design 2.3). Only iopub and
+// input_request pass, without a barrier or binary of their own.
+function filteredSend(payload) {
+  let message;
+  try {
+    message = JSON.parse(payload);
+  } catch {
+    message = null;
+  }
+  if (message?.kind !== "iopub" && message?.kind !== "input_request") {
+    writeErr(`[cdp-kernel] __cdpk_send dropped a payload that is not an iopub or input_request message\n`);
+    return;
+  }
+  delete message.barrier;
+  delete message.binary;
+  delete message.nonce;
+  send(message);
+}
 
 function send(payload) {
-  if (isBun ? typeof globalThis.__cdpk_send !== "function" : !attached) return; // host not attached yet
+  if (isBun ? channelWrite === null : !attached) return; // host not attached yet
   // Serialize before writing the marker: if the payload can't be
   // serialized (a BigInt, a cycle), the error reaches the cell without a
   // gated marker the host would wait on forever (#129). `payload` always
   // has a `kind`, so `body` is never "{}".
   const body = JSON.stringify(payload);
   if (isBun) {
-    globalThis.__cdpk_send(`{"barrier":${barrier(true)},${body.slice(1)}`);
+    if (markerNonce === null) queuedBodies.push(body);
+    else sendBunBody(body);
     return;
   }
   const n = ++barrierSeq;
@@ -82,9 +218,54 @@ function send(payload) {
 }
 
 // Read once, so a cell that changes the environment can't change it (#531).
-const kernelVersion = isDeno ? Deno.env.get("CDPK_VERSION") : process.env.CDPK_VERSION;
+const kernelVersion = cdpkConfig !== null ? cdpkConfig.version : isDeno ? Deno.env.get("CDPK_VERSION") : process.env.CDPK_VERSION;
+
+// BUNK-012/016: a rollback or listing is a `call` frame to the host; its callReply settles the entry.
+const pendingCalls = new Map();
+let nextCallId = 0;
+const CALL_ROLLBACK = "rollback";
+const CALL_REBASE = "rebase";
+const ROLLBACK_OUTSIDE_CELL = "jupyter.rollback() can only be called from a running cell";
+const EMPTY_BINARY = new Uint8Array(0);
+// Set once the checkpointer exists, right before the channel starts (Bun only).
+let checkpointer = null;
+
+/**
+ * BUNK-012..016: `jupyter.rollback()` and `jupyter.checkpoints()`. A rollback needs the running cell's own
+ * token, so a timer left by an earlier cell cannot roll back with another cell's skip list.
+ */
+async function checkpointCall(op, options) {
+  const token = op === CALL_ROLLBACK ? cellContext.getStore() : null;
+  if (op === CALL_ROLLBACK && (token === undefined || token !== activeToken || token.executionCount == null)) {
+    throw new Error(ROLLBACK_OUTSIDE_CELL);
+  }
+  const to = options?.to ?? null;
+  const keep = options?.keep ?? [];
+  if (to !== null && !Number.isInteger(to)) throw new TypeError("rollback: `to` must be an execution count");
+  if (!Array.isArray(keep) || keep.some((name) => typeof name !== "string")) throw new TypeError("rollback: `keep` must be a list of names");
+  const call = ++nextCallId;
+  const answered = new Promise((resolve) => pendingCalls.set(call, resolve));
+  channelWrite(JSON.stringify({ kind: "call", call, op, to, keep, skip: token?.names ?? [], nonce: markerNonce }));
+  const reply = await answered;
+  if (!reply.ok) throw new Error(reply.message);
+  if (op !== CALL_ROLLBACK) return reply.payload.checkpoints;
+  const { count, ...payload } = reply.payload;
+  const result = checkpointer.applyRestore(payload, reply.binary ?? EMPTY_BINARY, { atomic: true, declared: token.names, keep });
+  await rebaseCheckpoint(token.executionCount);
+  return { from: { count, phase: "pre" }, restored: result.restored, removed: result.removed, cleared: result.cleared, blocked: result.blocked, referenceOnly: result.referenceOnly, kept: result.kept, lost: result.lost.map((l) => l.name) };
+}
+
+/** BUNK-012: the host replaces the calling cell's pre-cell checkpoint with one of the restored bindings. */
+async function rebaseCheckpoint(count) {
+  const call = ++nextCallId;
+  const answered = new Promise((resolve) => pendingCalls.set(call, resolve));
+  channelWrite(JSON.stringify({ kind: "call", call, op: CALL_REBASE, count, nonce: markerNonce }));
+  const reply = await answered;
+  if (!reply.ok) writeErr(`[cdp-kernel] rolled back, but the checkpoint before cell [${count}] was not replaced: ${reply.message}\n`);
+}
 
 const jupyter = createJupyter({
+  checkpointCall: isBun ? checkpointCall : undefined,
   inspect: (value) => inspect(value),
   // jupyter.params (#456): the kernel's environment reaches the target.
   params: () => (isDeno ? Deno.env.get("GANYMEDE_PARAMS") : process.env.GANYMEDE_PARAMS),
@@ -95,7 +276,7 @@ const jupyter = createJupyter({
     isDeno
       ? { name: "deno", version: Deno.version.deno }
       : isBun
-      ? { name: "bun", version: Bun.version }
+      ? { name: "bun", version: bunVersion }
       : { name: "node", version: process.versions.node },
   base64,
   readFile,
@@ -170,11 +351,22 @@ function bunResolve(specifier) {
   else if (specifier.startsWith("jsr:")) pkg = packages.jsrToNpm(specifier.slice(4));
   if (pkg) {
     const { dir, alias } = packages.ensureInstalled(pkg, "bun", { lockFile: packages.findLockFile(cwd) });
-    return Bun.resolveSync(alias + pkg.subpath, dir);
+    return bunResolveSync(alias + pkg.subpath, dir);
   }
   // Relative, absolute, or a URL scheme such as node:, bun: or file:.
   if (/^(?:\.{0,2}\/|[a-z][a-z0-9+.-]*:)/i.test(specifier)) return resolveRelative(specifier);
-  return Bun.resolveSync(specifier, cwd);
+  return bunResolveSync(specifier, cwd);
+}
+
+// DENOC-001..007: set once the Bun compat runtime installs its loader (below); cells then import through it.
+let compatLoader = null;
+const SPECIFIER_WITH_SCHEME_OR_PATH = /^(?:\.{0,2}\/|[a-z][a-z0-9+.-]*:)/i;
+
+async function compatImport(specifier, options) {
+  const target = await compatLoader.prepare(specifier, replUrl.href, { signal: jupyter.namespace.signal });
+  // An unmapped bare specifier comes back unchanged: Bun resolves it from the notebook's directory, as before.
+  const resolved = target === specifier && !SPECIFIER_WITH_SCHEME_OR_PATH.test(target) ? bunResolveSync(target, cwd) : target;
+  return import(resolved, options);
 }
 
 // The inspector holds a promise it awaits (callFunctionOn with awaitPromise)
@@ -203,7 +395,7 @@ const yieldTask = () => new Promise((resolve) => setImmediate(resolve));
 // lacks (#172); the identity everywhere else.
 let explainError = (text) => text;
 
-globalThis.__cdpk = {
+const cdpk = {
   // The host calls this once it reads message records (Node and Deno).
   attach: () => void (attached = true),
   // Cell code awaits this first; see PRELUDE in src/transform.ts.
@@ -214,7 +406,9 @@ globalThis.__cdpk = {
     isDeno
       ? denoImport(specifier, options)
       : isBun
-      ? import(bunResolve(specifier), options)
+      ? compatLoader !== null
+        ? compatImport(specifier, options)
+        : import(bunResolve(specifier), options)
       : import(specifier, options),
   meta: {
     url: replUrl.href,
@@ -222,7 +416,8 @@ globalThis.__cdpk = {
     filename: fileURLToPath(replUrl),
     resolve: (specifier) => new URL(specifier, replUrl).href,
   },
-  barrier,
+  barrier: () => barrier(),
+  hello,
   hold,
   // inspect_request (#10). CDP targets find the value with
   // throwOnSideEffect and describe it here; Bun resolves the path here
@@ -258,7 +453,7 @@ globalThis.__cdpk = {
   commDispatchFromStdin() {
     const dispatch = () => {
       const { msgType, content, metadata, buffers, ownSignal } = readCommRecord();
-      return globalThis.__cdpk.commDispatch(msgType, content, metadata, buffers, ownSignal === true);
+      return cdpk.commDispatch(msgType, content, metadata, buffers, ownSignal === true);
     };
     // Node's inspector can run this call in the middle of a blocking stdin
     // read, e.g. a prompt's, when the message came on a kernel subshell
@@ -283,7 +478,40 @@ globalThis.__cdpk = {
     return JSON.stringify({ name: "Error", message: inspect(value), stack: "" });
   },
 };
-Object.defineProperty(globalThis, "__cdpk", { enumerable: false });
+// BUNK-030/031/038: the evaluator's view of the running cell. Only the channel's handler gets these.
+const BUN_CELL_MEMBERS = ["cellContext", "beginCell", "endCell", "isCellActive", "lateOutput", "logError", "checkpoint", "restore", "callReply"];
+if (isBun) {
+  Object.assign(cdpk, {
+    cellContext,
+    // Marks `token`'s cell as the running one; the returned promise rejects if an uncaught error fails it.
+    beginCell(token) {
+      activeToken = token;
+      lastCell = token.cell;
+      return new Promise((_, reject) => (failActiveCell = reject));
+    },
+    // With a token: only if it is still the active one. Without: the host abandoned the cell.
+    endCell(token) {
+      if (token !== undefined && token !== activeToken) return;
+      // BUNK-024/028: an incomplete sequence at the end of the cell's own output belongs to the cell.
+      for (const name of STREAM_NAMES) {
+        const held = streamDecoders[name];
+        if (held.owner === activeToken) sendOwnedText(name, held.decoder.decode(), activeToken);
+      }
+      activeToken = null;
+      failActiveCell = null;
+    },
+    isCellActive: (token) => token === activeToken,
+    lateOutput: (cell, name, text) => sendStreamText(name, text, cell),
+    logError: (text) => writeErr(text),
+  });
+}
+// BUNK-027: on Bun the channel's handler gets all of cdpk, while a cell sees
+// none of the members that talk to the channel.
+const cellVisibleCdpk = { ...cdpk };
+const channelOnly = isBun ? ["hello", "barrier", ...BUN_CELL_MEMBERS] : ["hello"];
+for (const name of channelOnly) delete cellVisibleCdpk[name];
+// BUNK-035: a cell can neither replace nor delete the kernel namespace.
+Object.defineProperty(globalThis, "__cdpk", { value: cellVisibleCdpk, enumerable: false, writable: false, configurable: false });
 
 globalThis.jupyter = jupyter.namespace;
 globalThis.prompt = jupyter.prompt;
@@ -304,6 +532,8 @@ if (isDeno) {
     jupyter: { value: jupyter.namespace, enumerable: true, configurable: true, writable: true },
   });
   Object.defineProperty(globalThis, "Deno", { ...descriptor, value: shim });
+} else if (isBun && cdpkConfig?.compat === true) {
+  await installBunCompat();
 } else if (process.env.CDPK_DENO_COMPAT === "1" && globalThis.Deno === undefined) {
   // Opt-in (install --deno-compat): a Deno namespace for notebooks written
   // against `deno jupyter`. See runtime/deno-compat.mjs for the trade-off.
@@ -315,6 +545,26 @@ if (isDeno) {
   explainError = (text) => explainMissing(text, shim);
 }
 
+/**
+ * DENOC-008..013, DENOC-020: the Deno-compatible Bun runtime. A `Deno` global with throwing stubs for what is not
+ * implemented, `Deno.jupyter` whose broadcast returns a promise (D10), and the loader (D1) behind `__cdpk.import`.
+ */
+async function installBunCompat() {
+  const here = (name) => new URL(name, import.meta.url).href;
+  // N16: the host only passes a path that it found inside the package's own test/ directory.
+  const hooks = cdpkConfig.testHooks ? await import(pathToFileURL(cdpkConfig.testHooks).href) : {};
+  const { createDenoShim, SHIM_TARGET } = await import(here("./deno-compat.mjs"));
+  const { createCompatLoader } = await import(here("./deno-loader-setup.mjs"));
+  const log = (line) => writeErr(`[cdp-kernel] ${line}\n`);
+  globalThis.Deno = createDenoShim({
+    jupyter: denoJupyterNamespace(jupyter.namespace),
+    target: SHIM_TARGET.bunCompat,
+    mainModule: replUrl.href,
+  });
+  // DENOC-017: the corpus checker builds its loader with the same recipe.
+  ({ loader: compatLoader } = createCompatLoader({ config: cdpkConfig, hooks, env: process.env, log }));
+  compatLoader.install();
+}
 /**
  * An error's stack, with its first line naming the error. Bun now and then
  * (about one throw in twenty, #216) records a stack whose first line is a
@@ -331,8 +581,26 @@ function stackOf(err) {
 }
 
 // An error thrown later by a cell's timer or promise must not kill the kernel.
+function uncaughtText(kind, err) {
+  return `${kind}: ${explainError(err instanceof Error ? (stackOf(err) || err.message) : inspect(err))}\n`;
+}
 function reportUncaught(kind, err) {
-  writeErr(`${kind}: ${explainError(err instanceof Error ? (stackOf(err) || err.message) : inspect(err))}\n`);
+  writeErr(uncaughtText(kind, err));
+}
+
+// BUNK-030/031: on Bun, an error while a cell runs fails that cell; any other is late output for its cell.
+function failOrLate(kind, err, store, hasContext) {
+  if (!runtimeReady) {
+    reportUncaught(kind, err);
+    process.exit(STARTUP_FAILURE_EXIT_CODE);
+  }
+  if (activeToken !== null && failActiveCell !== null && (!hasContext || store === activeToken || store === undefined)) {
+    failActiveCell(err);
+    return;
+  }
+  const cell = store?.cell ?? lastCell;
+  if (cell === undefined) reportUncaught(kind, err);
+  else sendStreamText("stderr", uncaughtText(kind, err), cell);
 }
 if (isDeno) {
   globalThis.addEventListener("unhandledrejection", (e) => {
@@ -343,6 +611,9 @@ if (isDeno) {
     e.preventDefault();
     reportUncaught("Uncaught", e.error);
   });
+} else if (isBun) {
+  process.on("unhandledRejection", (err) => failOrLate("Uncaught (in promise)", err, undefined, false));
+  process.on("uncaughtException", (err) => failOrLate("Uncaught", err, cellContext.getStore(), true));
 } else {
   process.on("unhandledRejection", (err) => reportUncaught("Uncaught (in promise)", err));
   process.on("uncaughtException", (err) => reportUncaught("Uncaught", err));
@@ -377,9 +648,53 @@ if (!isBun) {
 if (isBun) {
   const { startChannel } = await import("./bun-channel.mjs");
   const { createHandler } = await import("./evaluator.mjs");
-  startChannel(createHandler(globalThis.__cdpk), {
-    versions: { runtime: Bun.version, engine: `JavaScriptCore (WebKit ${process.versions.webkit.slice(0, 12)})` },
+  const { createCheckpointer } = await import("./checkpoint.mjs");
+  const primordials = await import("./primordials.mjs");
+  // Captured now, before any cell can patch them (BUNK-035).
+  const { serialize, deserialize, describe } = await import("bun:jsc");
+  const { types } = await import("node:util");
+  const { existsSync, writeFileSync } = await import("node:fs");
+  const bunHash = Bun.hash.bind(Bun);
+  checkpointer = createCheckpointer({
+    global: globalThis,
+    serialize: (value) => serialize(value, { binaryType: "nodebuffer" }),
+    deserialize,
+    // Two seeds: a 64-bit collision must not restore the wrong data.
+    hash: (bytes) => bunHash(bytes).toString(HASH_RADIX) + bunHash(bytes, SECOND_HASH_SEED).toString(HASH_RADIX),
+    isProxy: types.isProxy,
+    hasNamedOwnProperties: (value) => describeHasNamedProperties(describe(value)),
+    primordials,
   });
+  Object.assign(cdpk, {
+    // BUNK-001/042: the host must learn the walk began before it starts, so this is the first statement.
+    checkpoint(request) {
+      channelWrite(JSON.stringify({ kind: "ckptStart", id: request.id, nonce: markerNonce }));
+      const hook = request.testHook; // tests only: die, or hold the checkpoint open while a file exists
+      if (hook?.exit === true) process.exit(CHECKPOINT_EXIT_CODE);
+      if (typeof hook?.hold === "string") {
+        if (typeof hook.spin === "string") writeFileSync(hook.spin, "1");
+        while (existsSync(hook.hold)) { /* synchronous on purpose: the event loop must stay blocked */ }
+      }
+      return checkpointer.take(request);
+    },
+    // BUNK-019/020: per binding, so one bad copy does not lose the rest.
+    restore(request) {
+      if (request.testHook === TEST_HOOK_EXIT) process.exit(1);
+      if (request.testHook === TEST_HOOK_HANG) return new Promise(() => {});
+      const { restored, lost } = checkpointer.applyRestore(request, request.binary ?? EMPTY_BINARY, { atomic: false, declared: request.skip });
+      return { restored, lost };
+    },
+    callReply(request) {
+      const settle = pendingCalls.get(request.call);
+      pendingCalls.delete(request.call);
+      if (settle === undefined) writeErr(`[cdp-kernel] a callReply for no pending call (${request.call})\n`);
+      else settle(request);
+    },
+  });
+  channelWrite = startChannel(createHandler(cdpk), {
+    versions: { runtime: bunVersion, bun: bunVersion, engine: `JavaScriptCore (WebKit ${process.versions.webkit.slice(0, 12)})` },
+  }, undefined, () => markerNonce);
+  runtimeReady = true;
 }
 
 function writeAllSync(stream, bytes) {
@@ -400,26 +715,31 @@ async function platform() {
   }
   const util = await import("node:util");
   const fs = await import("node:fs");
+  // Bound now (BUNK-035): a cell can patch fs and util.
+  const { readFileSync, readSync } = fs;
+  const { inspect: utilInspect } = util;
   // Node writes to a pipe without blocking and queues what doesn't fit for
   // the event loop to flush. input() blocks the main thread in readSync, so
   // queued output, and the input_request's barrier marker after it, would
   // never reach the host (#131). Blocking writes finish before readSync
   // starts, as Node already does on Windows. Bun has no _handle and needs
   // its own fix (#180).
-  if (isBun) await syncBunOutput();
-  else for (const stream of [process.stdout, process.stderr]) stream._handle?.setBlocking?.(true);
+  const bunWriters = isBun ? await syncBunOutput() : null;
+  if (!isBun) for (const stream of [process.stdout, process.stderr]) stream._handle?.setBlocking?.(true);
   return {
-    inspect: (v) => util.inspect(v, { colors: true, depth: 4 }),
-    inspectPlain: (v) => util.inspect(v, { colors: false, depth: 2 }),
-    readFile: (p) => fs.readFileSync(p),
+    inspect: (v) => utilInspect(v, { colors: true, depth: 4 }),
+    inspectPlain: (v) => utilInspect(v, { colors: false, depth: 2 }),
+    readFile: (p) => readFileSync(p),
     // Bound now: a cell or library that patches process.stdout.write to
     // capture output must not swallow message records (#271).
-    writeOut: process.stdout.write.bind(process.stdout),
-    writeErr: process.stderr.write.bind(process.stderr),
+    // Bun: raw writes, because the patched process.stdout.write sends over
+    // fd 3, and markers and runtime diagnostics belong on the pipes.
+    writeOut: bunWriters ? bunWriters.writeOut : process.stdout.write.bind(process.stdout),
+    writeErr: bunWriters ? bunWriters.writeErr : process.stderr.write.bind(process.stderr),
     readStdin: (bytes) => {
       for (;;) {
         try {
-          return fs.readSync(0, bytes, 0, bytes.length, null);
+          return readSync(0, bytes, 0, bytes.length, null);
         } catch (err) {
           if (err.code !== "EAGAIN") throw err;
           Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
@@ -439,11 +759,12 @@ async function platform() {
 // is formatted as on Node.
 async function syncBunOutput() {
   const { writeAll } = await import("./bun-channel.mjs");
+  writeAllFd = writeAll;
   const { Console } = await import("node:console");
-  for (const [stream, fd] of [[process.stdout, 1], [process.stderr, 2]]) {
+  for (const [stream, name] of [[process.stdout, "stdout"], [process.stderr, "stderr"]]) {
     stream.write = (chunk, encoding, callback) => {
       if (typeof encoding === "function") [callback, encoding] = [encoding, undefined];
-      writeAll(fd, typeof chunk === "string" ? Buffer.from(chunk, encoding) : chunk);
+      emitStream(name, chunk, encoding);
       if (callback) process.nextTick(callback);
       return true;
     };
@@ -452,6 +773,7 @@ async function syncBunOutput() {
   for (const key of Object.keys(console)) {
     if (typeof sync[key] === "function") console[key] = sync[key].bind(sync);
   }
+  return { writeOut: (text) => writeAll(STDOUT_FD, text), writeErr: (text) => writeAll(STDERR_FD, text) };
 }
 
 // The host writes two kinds of record to stdin, both read synchronously: a

@@ -1,0 +1,98 @@
+{
+  "$`": {
+    "code": "console.log(await $`echo ${\"a b\"}`.text());",
+    "expect": "stdout: a b"
+  },
+  "$`.text": {
+    "code": "console.log(await $`printf hi`.text());",
+    "expect": "stdout: hi"
+  },
+  "$`.json": {
+    "code": "console.log(await $`printf '{\"a\":1}'`.json());",
+    "expect": "stdout: { a: 1 }"
+  },
+  "$`.env": {
+    "code": "console.log(await $`sh -c 'printf %s \"$CASE_VAR\"'`.env(\"CASE_VAR\", \"v1\").text());",
+    "expect": "stdout: v1"
+  },
+  "$`.noThrow": {
+    "code": "const r = await $`sh -c 'exit 3'`.noThrow();\nconsole.log(r.code);",
+    "expect": "stdout: 3 (no exception)"
+  },
+  "$`.printCommand": {
+    "code": "console.log(await $`echo hi`.printCommand().text());",
+    "expect": "stdout: hi; stderr shows the echoed command line"
+  },
+  "$`.quiet": {
+    "code": "console.log(await $`echo hi`.quiet().text());",
+    "expect": "stdout: hi, printed once by console.log (the command itself is silent)"
+  },
+  "$`.stderr": {
+    "code": "const r = await $`sh -c 'echo err 1>&2'`.stderr(\"piped\");\nconsole.log(r.stderr.trim());",
+    "expect": "stdout: err"
+  },
+  "$`.stdout": {
+    "code": "const r = await $`echo out`.stdout(\"piped\");\nconsole.log(r.stdout.trim());",
+    "expect": "stdout: out"
+  },
+  "$`.stdinText": {
+    "code": "console.log(await $`cat`.stdinText(\"from stdin\").text());",
+    "expect": "stdout: from stdin"
+  },
+  "$.raw": {
+    "code": "console.log(await $.raw`echo ${\"a  b\"}`.text());",
+    "expect": "stdout: a b (the argument is not quoted, so the shell splits it)"
+  },
+  "$.which": {
+    "code": "console.log(typeof (await $.which(\"sh\")));",
+    "expect": "stdout: string"
+  },
+  "$.dedent": {
+    "code": "console.log($.dedent`\n    a\n      b\n  `);",
+    "expect": "stdout: a, then b indented by two spaces"
+  },
+  "$.withRetries": {
+    "code": "let n = 0;\nconst r = await $.withRetries({\n  count: 2,\n  delay: 1,\n  action: async () => {\n    n++;\n    if (n < 2) throw new Error(\"retry\");\n    return \"ok\";\n  },\n});\nconsole.log(r, n);",
+    "expect": "stdout: ok 2"
+  },
+  "$.path": {
+    "code": "const tmp = await Deno.makeTempDir();\nconsole.log($.path(tmp).join(\"a.txt\").basename());\nawait Deno.remove(tmp, { recursive: true });",
+    "expect": "stdout: a.txt"
+  },
+  "$.path().readText": {
+    "code": "const tmp = await Deno.makeTempDir();\nconst p = $.path(tmp).join(\"a.txt\");\nawait Deno.writeTextFile(p.toString(), \"data\");\nconsole.log(await p.readText());\nawait Deno.remove(tmp, { recursive: true });",
+    "expect": "stdout: data"
+  },
+  "$.progress": {
+    "code": "const pb = $.progress(\"work\", { length: 1 });\npb.finish();\nconsole.log(\"done\");",
+    "expect": "stdout: done (the bar draws nothing without a TTY)"
+  },
+  "$.log": {
+    "code": "$.log(\"hello\");",
+    "expect": "stderr: hello"
+  },
+  "$.logLight": {
+    "code": "$.logLight(\"dim note\");",
+    "expect": "stderr: dim note"
+  },
+  "$.logWarn": {
+    "code": "$.logWarn(\"careful\");",
+    "expect": "stderr contains: careful"
+  },
+  "$.logError": {
+    "code": "$.logError(\"failed:\", \"reason\");",
+    "expect": "stderr contains: failed: reason"
+  },
+  "$.logStep": {
+    "code": "$.logStep(\"Building\");",
+    "expect": "stderr contains: Building"
+  },
+  "$.logGroup": {
+    "code": "$.logGroup(\"Group\");\n$.log(\"inside\");\n$.logGroupEnd();",
+    "expect": "stderr contains: Group, then inside indented under it"
+  },
+  "$.logGroupEnd": {
+    "code": "$.logGroup(\"Group\");\n$.logGroupEnd();\n$.log(\"outside\");",
+    "expect": "stderr contains: outside, not indented"
+  }
+}

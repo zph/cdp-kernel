@@ -7,7 +7,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readlinkSy
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { REAPER_SCRIPT } from "../src/children.ts";
+import { descendantsFrom, interruptTargets, REAPER_SCRIPT } from "../src/children.ts";
 import { connectionFile } from "./ports.ts";
 
 const REPO = fileURLToPath(new URL("..", import.meta.url));
@@ -128,3 +128,58 @@ test("the helper kills what is still registered, and removes its directories, wh
   assert.ok(alive(kept.pid!), "a forgotten pid is left alone");
   assert.ok(!existsSync(leftover), `${leftover} left behind`);
 });
+
+test("BUNK-037: descendantsFrom lists every descendant of a pid from a ps table, excluding the pid itself", () => {
+  const table: [number, number][] = [[1, 0], [10, 1], [11, 10], [12, 10], [13, 12], [20, 1], [21, 20]];
+  assert.deepEqual(descendantsFrom(table, 10).sort((a, b) => a - b), [11, 12, 13]);
+  assert.deepEqual(descendantsFrom(table, 13), []);
+  assert.deepEqual(descendantsFrom(table, 99), []);
+});
+
+test("BUNK-037: interrupt targets exclude the cell-start snapshot", () => {
+  assert.deepEqual(interruptTargets([11, 12, 13], new Set([11, 13])), [12]);
+  assert.deepEqual(interruptTargets([11, 12], new Set()), [11, 12]);
+  assert.deepEqual(interruptTargets([11], new Set([11, 99])), []);
+});
+
+test("BUNK-037: without a pre-cell snapshot an interrupt signals no descendant and says why", () => {
+  assert.deepEqual(interruptTargets([11, 12], undefined), [], "no snapshot: nothing is signalled");
+});
+
+/** dash where installed (/bin/sh on Debian and Ubuntu, so Linux CI runs this under dash), else /bin/sh. */
+const POSIX_SH = spawnSync("dash", ["-c", "true"]).status === 0 ? "dash" : "/bin/sh";
+
+test("BUNK-023: the reaper kills a registered process group under a strict POSIX sh, and forgets one told to", { skip: process.platform === "win32" }, async () => {
+  const group = (cmd: string) => spawn("/bin/sh", ["-c", cmd], { detached: true, stdio: "ignore" });
+  const killed = group("sleep 300 & wait");
+  const forgotten = group("sleep 300 & wait");
+  try {
+    const gone = new Promise((r) => killed.once("exit", r));
+    const reaper = spawn(POSIX_SH, ["-c", REAPER_SCRIPT], { stdio: ["pipe", "ignore", "ignore"] });
+    const exited = new Promise((r) => reaper.once("exit", r));
+    reaper.stdin.end(`g${killed.pid}\ng${forgotten.pid}\n-g${forgotten.pid}\n`);
+    await exited;
+    await gone;
+    assert.equal(isAlive(forgotten.pid!), true, "a forgotten group was killed");
+  } finally {
+    for (const child of [killed, forgotten]) {
+      try {
+        process.kill(-child.pid!, "SIGKILL");
+      } catch (err) {
+        // ESRCH: already gone. EPERM: macOS refuses killpg on a group whose members are all exiting zombies.
+        const code = (err as NodeJS.ErrnoException).code;
+        if (code !== "ESRCH" && code !== "EPERM") throw err;
+      }
+    }
+  }
+});
+
+function isAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ESRCH") return false;
+    throw err;
+  }
+}

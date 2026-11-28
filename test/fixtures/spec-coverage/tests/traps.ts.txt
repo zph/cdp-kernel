@@ -1,0 +1,17 @@
+test("real test", () => {
+  run(")");
+});
+// BUNK-010 follows a test and is outside it.
+if (/x/.test("y")) {
+  // BUNK-011
+}
+test.skip("skipped", () => {
+  // BUNK-012
+});
+test.todo("todo BUNK-013");
+describe("suite", () => {
+  // BUNK-014
+});
+test("control", () => {
+  // BUNK-015
+});

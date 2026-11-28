@@ -25,6 +25,7 @@ import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, 
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { Atomics, Date, Error, Int32Array, JSON, Number, Object, Promise, SharedArrayBuffer, String, SyntaxError, TextDecoder, URL, setTimeout, process } from "./primordials.mjs"; // BUNK-035
 
 const SPEC_RE = /^((?:@[^/@]+\/)?[^/@]+)(?:@([^/]+))?(\/.*)?$/;
 
@@ -79,11 +80,15 @@ function cacheDir(installer) {
 //     "remote" unless allowed (#39). `root` is the narrowest value that works
 //     (`true`, which looks right, is invalid and warns), and only the JSR
 //     install gets it.
-export function installCommand(installer, alias, name, range) {
+//   - `ignoreScripts` (DENOC-005, Deno-compat mode only): no lifecycle scripts run, as in Deno.
+//     It is passed only when asked, so installs outside compat mode are unchanged (DENOC-020).
+export const IGNORE_SCRIPTS_FLAG = "--ignore-scripts";
+export function installCommand(installer, alias, name, range, { ignoreScripts = false } = {}) {
   const spec = `${alias}@npm:${name}@${range}`;
+  const scriptFlags = ignoreScripts ? [IGNORE_SCRIPTS_FLAG] : [];
   // The Bun target runs this inside Bun, so it uses its own binary.
-  if (installer === "bun") return { cmd: process.execPath, args: ["add", "--silent", "--exact", spec] };
-  const args = ["install", "--no-audit", "--no-fund", "--loglevel=error", "--save-exact", spec];
+  if (installer === "bun") return { cmd: process.execPath, args: ["add", "--silent", "--exact", ...scriptFlags, spec] };
+  const args = ["install", "--no-audit", "--no-fund", "--loglevel=error", "--save-exact", ...scriptFlags, spec];
   return name.startsWith("@jsr/") ? { cmd: "npm", args, env: { npm_config_allow_remote: "root" } } : { cmd: "npm", args };
 }
 
@@ -357,7 +362,7 @@ function spawnInstall(cmd, args, cwd, env = {}) {
 }
 
 /** spawnInstall without blocking: the kernel host keeps answering while it runs (#149). */
-function spawnInstallAsync(cmd, args, cwd, env = {}) {
+export function spawnInstallAsync(cmd, args, cwd, env = {}) {
   const spawned = spawnCommand(cmd, args);
   return new Promise((resolve) => {
     let stderr = "";
@@ -426,12 +431,12 @@ function checkInstall(result, installer, name, version) {
  * unlocked one is recorded once installed. `run` is the install command
  * runner, replaceable in tests.
  */
-export function ensureInstalled({ name, range }, installer = "npm", { lockFile = null, run = spawnInstall } = {}) {
+export function ensureInstalled({ name, range }, installer = "npm", { lockFile = null, run = spawnInstall, ignoreScripts = false } = {}) {
   const dir = cacheDir(installer);
   return withInstallLock(dir, () => {
     const request = lockedRequest(name, range, lockFile);
     if (installedVersion(dir, request.alias) === null) {
-      const { cmd, args, env } = installCommand(installer, request.alias, name, request.version);
+      const { cmd, args, env } = installCommand(installer, request.alias, name, request.version, { ignoreScripts });
       checkInstall(run(cmd, args, dir, env), installer, name, request.version);
     }
     recordLock(dir, name, range, lockFile, request);
@@ -440,12 +445,16 @@ export function ensureInstalled({ name, range }, installer = "npm", { lockFile =
 }
 
 /** ensureInstalled for the kernel host (workerd's bundler), which mustn't block (#149). */
-export function ensureInstalledAsync({ name, range }, installer = "npm", { lockFile = null, run = spawnInstallAsync } = {}) {
+export function ensureInstalledAsync(
+  { name, range },
+  installer = "npm",
+  { lockFile = null, run = spawnInstallAsync, ignoreScripts = false } = {},
+) {
   const dir = cacheDir(installer);
   return withInstallLockAsync(dir, async () => {
     const request = lockedRequest(name, range, lockFile);
     if (installedVersion(dir, request.alias) === null) {
-      const { cmd, args, env } = installCommand(installer, request.alias, name, request.version);
+      const { cmd, args, env } = installCommand(installer, request.alias, name, request.version, { ignoreScripts });
       checkInstall(await run(cmd, args, dir, env), installer, name, request.version);
     }
     await recordLockAsync(dir, name, range, lockFile, request);

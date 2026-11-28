@@ -3,7 +3,8 @@
 import { type TestContext, test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
@@ -19,6 +20,12 @@ import type { JsonObject } from "../src/message.ts";
 import { FakeChannels } from "./fake-channels.ts";
 
 await loadTypeStripper("esbuild");
+
+const FILE_POLL_MS = 20;
+const CELL_CPU_US = 200_000;
+const MIN_CPU_GROWTH_S = 0.15;
+/** kernel_cpu is rounded to 0.1. */
+const KERNEL_CPU_ROUNDING = 0.1;
 
 const hasDeno = spawnSync("deno", ["--version"]).status === 0;
 /** Where the OS reports a process's memory and CPU time. */
@@ -146,6 +153,21 @@ test("a host that can't measure usage still answers usage_request", async () => 
   assert.deepEqual((await channels.replyOf("usage_reply")).content, {});
 });
 
+// kernel_cpu is a percentage of one CPU over the time since the previous reply (host process plus target), so
+// it cannot be compared across windows of different lengths; this bounds it from below by the CPU burned inside
+// the window and the window's length as the test saw it (which is at least as long as the meter's).
+test("kernel_cpu covers the CPU the measured process burns between two replies", async () => {
+  const meter = new UsageMeter();
+  const started = performance.now();
+  await meter.reply(null);
+  const base = process.cpuUsage();
+  for (let used = { user: 0, system: 0 }; used.user + used.system < CELL_CPU_US; used = process.cpuUsage(base));
+  const reply = await meter.reply(null);
+  const windowMs = performance.now() - started;
+  const floor = CELL_CPU_US / (windowMs * 1000) * 100 - KERNEL_CPU_ROUNDING;
+  assert.ok(typeof reply.kernel_cpu === "number" && reply.kernel_cpu >= floor, `kernel_cpu ${reply.kernel_cpu} < ${floor}`);
+});
+
 const launchers = {
   node: { launch: () => Target.launch("node", events), missing: false },
   deno: { launch: () => Target.launch("deno", events), missing: !hasDeno && "deno not on PATH" },
@@ -179,21 +201,46 @@ for (const [runtime, { launch: start, missing }] of Object.entries(launchers)) {
     assert.ok(after.memory! - before.memory! > 200 * 1024 * 1024, `${before.memory} -> ${after.memory}`);
   });
 
-  test(`a ${runtime} target's busy cell shows as kernel CPU, and usage answers while it runs`, { skip }, async (t) => {
+  test(`a ${runtime} target's busy cell shows as target CPU, and usage answers while it runs`, { skip }, async (t) => {
     const { target } = await launch(t);
     const meter = new UsageMeter();
     await meter.reply(target);
-    // workerd's clock stands still while a cell runs without I/O, so there
-    // the cell counts instead of watching the time.
+    const before = (await target.usage!()).cpuTime;
+    assert.ok(before !== undefined, "the target reports its CPU time");
+    // The cell burns CPU time of its own process (not wall time) before it
+    // signals, then spins until the test lets it stop. workerd has no
+    // filesystem, so its cell is a counted loop with no signal.
+    const dir = mkdtempSync(join(tmpdir(), "cdpk-usage-"));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const startedFile = join(dir, "started");
+    const stopFile = join(dir, "stop");
     const busy = runtime === "workerd"
       ? "{ let n = 0; for (let i = 0; i < 4e9; i++) n += i & 1; }"
-      : "{ const end = Date.now() + 1500; while (Date.now() < end); }";
-    const cell = target.evaluate(target.transform(busy, {}));
-    await new Promise((r) => setTimeout(r, 1000));
-    const started = Date.now();
-    const reply = await meter.reply(target);
-    assert.ok(Date.now() - started < 1000, `usage took ${Date.now() - started} ms during a busy cell`);
-    assert.ok((reply.kernel_cpu as number) >= 50, JSON.stringify(reply));
-    await cell;
+      : `{
+          const fs = await import("node:fs");
+          const base = process.cpuUsage();
+          for (let u = base; u.user + u.system < ${CELL_CPU_US}; u = process.cpuUsage(base));
+          fs.writeFileSync(${JSON.stringify(startedFile)}, "");
+          while (!fs.existsSync(${JSON.stringify(stopFile)}));
+        }`;
+    let settled = false;
+    const cell = target.evaluate(target.transform(busy, {})).finally(() => void (settled = true));
+    try {
+      if (runtime === "workerd") {
+        const first = await Promise.race([meter.reply(target).then(() => "reply"), cell.then(() => "cell", () => "cell")]);
+        assert.equal(first, "reply", "usage answered only after the cell ended");
+        return;
+      }
+      while (!existsSync(startedFile)) await new Promise((r) => setTimeout(r, FILE_POLL_MS));
+      const reply = await meter.reply(target);
+      assert.equal(settled, false, "usage answered only after the cell ended");
+      assert.equal(typeof reply.kernel_cpu, "number", JSON.stringify(reply));
+      assert.ok(Number.isFinite(reply.kernel_cpu) && (reply.kernel_cpu as number) >= 0, JSON.stringify(reply));
+      const after = (await target.usage!()).cpuTime;
+      assert.ok(after !== undefined && after - before >= MIN_CPU_GROWTH_S, `target CPU ${before} -> ${after} s`);
+    } finally {
+      writeFileSync(stopFile, "");
+      await cell.catch(() => {});
+    }
   });
 }

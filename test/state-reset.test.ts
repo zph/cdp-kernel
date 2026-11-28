@@ -24,8 +24,11 @@ class FakeWorker implements WorkerLike {
     if (type === "message") this.#message.push(listener as MessageListener);
     else this.#error.push(listener as ErrorListener);
   }
+  /** Every op the host sent, in order. */
+  readonly ops: string[] = [];
   postMessage(message: unknown): void {
     const msg = message as { op: string; id: number };
+    this.ops.push(msg.op);
     if (msg.op === "info") queueMicrotask(() => this.emit({ kind: "reply", id: msg.id, userAgent: "Chrome/141" }));
     if (msg.op === "ping" && !this.busy) queueMicrotask(() => this.emit({ kind: "reply", id: msg.id }));
   }
@@ -85,4 +88,20 @@ test("a target that ends on its own is marked with reason exit", async () => {
   assert.match(String(note.content.text), /browser Worker error: boom/);
   const reset = stderr(channels).find((m) => "cdp_kernel" in m.metadata);
   assert.deepEqual(reset?.metadata, { cdp_kernel: { state_reset: true, reason: "exit", runtime: "browser" } });
+});
+
+test("BUNK-021: node target death adds no restore notice", async () => {
+  // The browser target stands in for every target without restoresState (node, deno): today's note, nothing more.
+  const { channels, worker } = await start();
+  worker.fail();
+  await channels.replyOf("execute_reply");
+  const next = channels.push("shell", "execute_request", { code: "1", silent: false });
+  // The notice would be published before the next cell's eval reaches the Worker.
+  while (worker.ops.filter((op) => op === "eval").length < 2) await new Promise((r) => setTimeout(r, 5));
+  const marked = stderr(channels).filter((m) => "cdp_kernel" in m.metadata);
+  assert.equal(marked.length, 1, "exactly the exit note carries cdp_kernel metadata");
+  assert.deepEqual(marked[0].metadata, { cdp_kernel: { state_reset: true, reason: "exit", runtime: "browser" } });
+  assert.ok(stderr(channels).every((m) => !String(m.content.text).includes("restored")));
+  worker.fail();
+  await channels.replyOf("execute_reply", next);
 });
