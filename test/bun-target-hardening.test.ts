@@ -9,6 +9,8 @@ import { BunTarget } from "../src/bun-target.ts";
 import { Interrupted, type TargetEvents } from "../src/target.ts";
 import { loadTypeStripper } from "../src/transform.ts";
 import { hasBun } from "./bun.ts";
+/** A gated ps helper can still be writing into a scratch dir as it is removed (ENOTEMPTY on Linux). */
+const RM_RETRIES = 5;
 
 await loadTypeStripper("esbuild");
 
@@ -45,7 +47,7 @@ async function launch(
   );
   t.after(() => {
     target.kill();
-    rmSync(dir, { recursive: true, force: true });
+    rmSync(dir, { recursive: true, force: true, maxRetries: RM_RETRIES });
   });
   const evaluate = (code: string, cell?: number) =>
     target.evaluate(target.transform(code, {}), cell === undefined ? undefined : { cell, executionCount: cell });
@@ -146,7 +148,7 @@ async function startedPrinted(streams: Launched["streams"]): Promise<void> {
 test("BUNK-037: descendants are signalled while the interrupted cell still runs", { skip }, async (t) => {
   const sent = recordInterrupts(t);
   const dir = mkdtempSync(join(tmpdir(), "cdpk-harden-ps-"));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: RM_RETRIES }));
   const psGate = join(dir, "ps-go");
   const h = await launch(t, { psCommand: gatedPs(dir, psGate) });
   const cell = h.evaluate(holdUntil(join(dir, "never")), 1);
@@ -160,7 +162,7 @@ test("BUNK-037: descendants are signalled while the interrupted cell still runs"
 
 test("BUNK-038: an interrupt during the pre-cell snapshot wait interrupts that cell", { skip }, async (t) => {
   const dir = mkdtempSync(join(tmpdir(), "cdpk-harden-ps-"));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: RM_RETRIES }));
   const psGate = join(dir, "ps-go");
   const ranMarker = join(dir, "cell-ran");
   // Call 1 is the snapshot the cell's evaluate waits on.
@@ -179,7 +181,7 @@ test("BUNK-038: an interrupt during the pre-cell snapshot wait interrupts that c
 test("BUNK-037: no SIGINT to descendants when the cell ended and another began before ps returned", { skip }, async (t) => {
   const sent = recordInterrupts(t);
   const dir = mkdtempSync(join(tmpdir(), "cdpk-harden-ps-"));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: RM_RETRIES }));
   const psGate = join(dir, "ps-go");
   const firstGo = join(dir, "first-go");
   const secondGo = join(dir, "second-go");
@@ -201,7 +203,7 @@ test("BUNK-037: no SIGINT to descendants when the cell ended and another began b
 test("BUNK-037: a process present at cell start is not signalled by an interrupt of the cell", { skip }, async (t) => {
   const sent = recordInterrupts(t);
   const dir = mkdtempSync(join(tmpdir(), "cdpk-harden-ps-"));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: RM_RETRIES }));
   // Every ps call lists the fake descendant, so the snapshot taken before the cell holds it.
   const ps = join(dir, "ps");
   writeFileSync(ps, `#!/bin/sh\n/bin/ps -A -o pid=,ppid=\nparent=$PPID\n/bin/ps -A -o pid=,ppid= | awk -v p="$parent" '$2==p{print ${FAKE_DESCENDANT_PID}, $1}'\n`);
@@ -217,7 +219,7 @@ test("BUNK-037: a process present at cell start is not signalled by an interrupt
 test("BUNK-037: without a pre-cell snapshot an interrupt signals no descendant and says why", { skip }, async (t) => {
   const sent = recordInterrupts(t);
   const dir = mkdtempSync(join(tmpdir(), "cdpk-harden-ps-"));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: RM_RETRIES }));
   // The first call (the snapshot) fails; later ones list the fake descendant.
   const ps = join(dir, "ps");
   const counter = join(dir, "ps-calls");

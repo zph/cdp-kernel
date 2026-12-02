@@ -24,7 +24,8 @@ await loadTypeStripper("esbuild");
 const FILE_POLL_MS = 20;
 const CELL_CPU_US = 200_000;
 const MIN_CPU_GROWTH_S = 0.15;
-/** kernel_cpu is rounded to 0.1. */
+/** kernel_cpu is rounded to 0.1, and the kernel and test clocks differ by a fraction of a percent. */
+const KERNEL_CPU_TOLERANCE = 0.02;
 const KERNEL_CPU_ROUNDING = 0.1;
 
 const hasDeno = spawnSync("deno", ["--version"]).status === 0;
@@ -164,7 +165,7 @@ test("kernel_cpu covers the CPU the measured process burns between two replies",
   for (let used = { user: 0, system: 0 }; used.user + used.system < CELL_CPU_US; used = process.cpuUsage(base));
   const reply = await meter.reply(null);
   const windowMs = performance.now() - started;
-  const floor = CELL_CPU_US / (windowMs * 1000) * 100 - KERNEL_CPU_ROUNDING;
+  const floor = CELL_CPU_US / (windowMs * 1000) * 100 * (1 - KERNEL_CPU_TOLERANCE) - KERNEL_CPU_ROUNDING;
   assert.ok(typeof reply.kernel_cpu === "number" && reply.kernel_cpu >= floor, `kernel_cpu ${reply.kernel_cpu} < ${floor}`);
 });
 
