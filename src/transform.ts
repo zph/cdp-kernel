@@ -313,6 +313,9 @@ function patternNames(pattern: Pattern, names: Set<string>): void {
   }
 }
 
+/** BUNK-012: the marker before the JSON list of declared names; runtime/evaluator.mjs exports the same text. */
+export const EVAL_NAMES_TAG = "cdpk:names=";
+
 /**
  * Makes a cell's declarations global without replMode, the tslab/IJavascript
  * technique: the cell runs inside an async function (for top-level await),
@@ -404,7 +407,9 @@ function hoistForEval(js: string): string {
   // transformCell's one-line prelude (#150).
   const declare = names.size > 0 ? `var ${[...names].join(", ")}; ` : "";
   const publish = functions.map((name) => ` globalThis.${name} = ${name};`).join("");
-  return `${declare}(async () => { 'use strict';${publish}\n${applyEdits(js, edits)}\n})()`;
+  // BUNK-012: the names this cell declares, read by the evaluator from line 1 only, so a rollback assigns them the checkpoint's value or undefined instead of deleting them.
+  const namesTag = `/*${EVAL_NAMES_TAG}${JSON.stringify([...names])}*/`;
+  return `${declare}(async () => { 'use strict';${publish} ${namesTag}\n${applyEdits(js, edits)}\n})()`;
 }
 
 export function transformCell(code: string, options: CellTransformOptions = {}): string {
@@ -437,4 +442,93 @@ export function transformCellForEval(code: string, options: CellTransformOptions
  */
 export function objectLiteralCandidate(code: string): string | null {
   return code.trimStart().startsWith("{") && !code.trimEnd().endsWith(";") ? `(${code})` : null;
+}
+
+export interface CellImportSpecifier {
+  specifier: string;
+  attributes?: Record<string, string>;
+}
+
+interface AttributeNode extends Node {
+  key: { type: string; name?: string; value?: unknown };
+  value: { value?: unknown };
+}
+
+interface ImportExpressionNode extends Node {
+  source: { type: string; value?: unknown; quasis?: { value: { cooked: string } }[]; expressions?: unknown[] };
+  options?: { type: string; properties?: { key?: { name?: string; value?: unknown }; value?: { type: string; properties?: AttributeLikeProperty[] } }[] } | null;
+}
+
+interface AttributeLikeProperty {
+  key?: { name?: string; value?: unknown };
+  value?: { value?: unknown };
+}
+
+function attributeRecord(entries: { key: string; value: unknown }[]): Record<string, string> | undefined {
+  if (entries.length === 0) return undefined;
+  return Object.fromEntries(entries.map((e) => [e.key, String(e.value)]));
+}
+
+function declarationAttributes(node: { attributes?: Node[] }): Record<string, string> | undefined {
+  return attributeRecord(
+    (node.attributes ?? []).map((a) => {
+      const attr = a as AttributeNode;
+      return { key: String(attr.key.type === "Literal" ? attr.key.value : attr.key.name), value: attr.value.value };
+    }),
+  );
+}
+
+function dynamicImportAttributes(node: ImportExpressionNode): Record<string, string> | undefined {
+  const withProp = node.options?.properties?.find((p) => (p.key?.name ?? p.key?.value) === "with");
+  const inner = withProp?.value?.properties;
+  if (!inner) return undefined;
+  return attributeRecord(inner.map((p) => ({ key: String(p.key?.name ?? p.key?.value), value: p.value?.value })));
+}
+
+function staticSource(source: ImportExpressionNode["source"]): string | undefined {
+  if (source.type === "Literal" && typeof source.value === "string") return source.value;
+  if (source.type === "TemplateLiteral" && source.expressions?.length === 0 && source.quasis?.length === 1) {
+    return source.quasis[0].value.cooked;
+  }
+  return undefined;
+}
+
+/**
+ * DENOC-016 DENOC-017: the module specifiers a cell names statically, in source order: import
+ * declarations, `export ... from`, and `import()` calls whose argument is a literal.
+ * Reads the stripped JavaScript without evaluating anything. Throws CellSyntaxError for code it rejects.
+ */
+export function cellImportSpecifiers(code: string, options: CellTransformOptions = {}): CellImportSpecifier[] {
+  const program = parseCell(stripTypes(code, options));
+  const found: (CellImportSpecifier & { start: number })[] = [];
+  const add = (start: number, specifier: string | undefined, attributes: Record<string, string> | undefined) => {
+    if (specifier === undefined) return;
+    found.push(attributes ? { start, specifier, attributes } : { start, specifier });
+  };
+  full(program, (node) => {
+    switch (node.type) {
+      case "ImportDeclaration": {
+        const decl = node as ImportDeclarationNode;
+        add(node.start, String(decl.source.value), declarationAttributes(decl));
+        break;
+      }
+      case "ExportNamedDeclaration": {
+        const decl = node as ExportNamedNode & { source: { value: unknown } | null; attributes?: Node[] };
+        if (decl.source) add(node.start, String(decl.source.value), declarationAttributes(decl));
+        break;
+      }
+      case "ExportAllDeclaration": {
+        const decl = node as Node & { source: { value: unknown }; attributes?: Node[] };
+        add(node.start, String(decl.source.value), declarationAttributes(decl));
+        break;
+      }
+      case "ImportExpression": {
+        const expr = node as ImportExpressionNode;
+        add(node.start, staticSource(expr.source), dynamicImportAttributes(expr));
+        break;
+      }
+    }
+  });
+  found.sort((a, b) => a.start - b.start);
+  return found.map(({ start: _start, ...rest }) => rest);
 }

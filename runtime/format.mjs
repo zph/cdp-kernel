@@ -4,7 +4,9 @@
 // arrays on one line, Map, Set, Date, Error, class names, circular
 // references), without colours.
 //
-// No imports: this file must load in every target.
+// Imports only primordials.mjs, which loads in every target.
+
+import { Array, Date, Error, Function, JSON, Map, Math, Number, Object, Promise, Reflect, RegExp, Set, String } from "./primordials.mjs"; // BUNK-035
 
 const MAX_ITEMS = 100;
 

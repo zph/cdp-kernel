@@ -14,11 +14,14 @@ export function cacheDirPath(
   env?: { [name: string]: string | undefined },
   home?: string,
 ): string;
+export const IGNORE_SCRIPTS_FLAG: "--ignore-scripts";
+/** `ignoreScripts` (DENOC-005) adds --ignore-scripts; it is off unless asked. */
 export function installCommand(
   installer: Installer,
   alias: string,
   name: string,
   range: string,
+  options?: { ignoreScripts?: boolean },
 ): { cmd: string; args: string[]; env?: { [name: string]: string } };
 /** How to spawn an install command; on Windows, npm runs through cmd.exe. */
 export function spawnCommand(
@@ -36,7 +39,7 @@ export type InstallRunner = (
 export function ensureInstalled(
   pkg: { name: string; range: string },
   installer?: Installer,
-  options?: { lockFile?: string | null; run?: InstallRunner },
+  options?: { lockFile?: string | null; run?: InstallRunner; ignoreScripts?: boolean },
 ): { dir: string; alias: string };
 /** ensureInstalled without blocking the event loop; `run` may return a promise. */
 export function ensureInstalledAsync(
@@ -45,8 +48,11 @@ export function ensureInstalledAsync(
   options?: {
     lockFile?: string | null;
     run?: (...args: Parameters<InstallRunner>) => ReturnType<InstallRunner> | Promise<ReturnType<InstallRunner>>;
+    ignoreScripts?: boolean;
   },
 ): Promise<{ dir: string; alias: string }>;
+/** spawnInstall without blocking the event loop. */
+export function spawnInstallAsync(cmd: string, args: string[], cwd: string, env?: { [name: string]: string }): Promise<{ status: number | null; stderr?: string; error?: Error }>;
 /** Where a package is installed in the cache, or null; never installs. */
 export function installedPackageDir(
   pkg: { name: string; range: string },

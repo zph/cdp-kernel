@@ -10,6 +10,8 @@
 //
 // Design: https://github.com/tlockney/ganymede/blob/main/docs/host-api.md
 
+import { Array, Error, Map, Object, Promise, Set, String, clearTimeout, setTimeout } from "./primordials.mjs"; // BUNK-035
+
 export const HOST_TARGET = "ganymede.host.v1";
 
 const CODES = new Set(["unavailable", "denied", "cancelled", "timeout", "failed", "disconnected"]);

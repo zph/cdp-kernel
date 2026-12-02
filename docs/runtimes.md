@@ -53,8 +53,14 @@ install with `bun add`. Two things behave differently from Node:
   (`const fetch = ...`) replaces that global. Only an expression statement
   at the very end of a cell is shown as its result.
 - Interrupting a cell that's busy computing stops Bun. The next cell
-  starts a fresh Bun without the earlier state, and the cell output says
-  so. A cell that's waiting (on a timer, a fetch) is interrupted in place.
+  starts a fresh Bun, with the plain-data bindings restored from a
+  checkpoint; functions, class instances and clients are lost, and the
+  notice names them. A cell that's waiting (on a timer, a fetch) is
+  interrupted in place.
+
+Bun also keeps checkpoints of your bindings and has
+`await jupyter.rollback()` to undo a failed cell's changes to them; see
+[Checkpoints and rollback](integration-bun.md#checkpoints-and-rollback).
 
 ## workerd
 
@@ -165,7 +171,8 @@ workerd 2026-10-15 and celld 0.6.2.
   with the package already downloaded.
 - **Interrupt a busy cell** is from interrupting `while (true) {}` to the
   next cell's reply. Bun, workerd and celld restart the target to stop it
-  (and lose the notebook's state); Node and Deno stop it in place.
+  (workerd and celld lose the notebook's state; Bun restores plain-data
+  bindings from a checkpoint); Node and Deno stop it in place.
 
 Your numbers will differ with the machine. The `Bench` workflow runs the
 same script on GitHub's Ubuntu runners on every push to `main` and weekly,

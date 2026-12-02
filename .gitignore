@@ -13,3 +13,9 @@ docs/.vitepress/cache/
 # Python bytecode cache (test/e2e.py)
 __pycache__/
 *.pyc
+# Makefile check logs
+.logs/
+
+# Fixtures and differential cases the ignore rules above would otherwise drop
+!test/fixtures/**/deno.lock
+!test/deno-diff/cases/env.*

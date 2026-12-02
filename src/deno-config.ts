@@ -7,7 +7,7 @@
 // because cells are transpiled by esbuild in the host, not by Deno.
 
 import { existsSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import type { CellTransformOptions, JsxOptions } from "./transform.ts";
 import { isTrustedCandidate, trustedAncestors } from "../runtime/node-hooks.mjs";
 
@@ -128,4 +128,62 @@ export function loadDenoProject(notebookDir: string): DenoProject | null {
     throw new Error(`cannot read Deno config ${configPath}: ${reason}`);
   }
   return { configPath, transform: transformOptionsFromConfig(config) };
+}
+
+/** Why a config that exists was rejected. */
+export const DENO_CONFIG_REJECTION = {
+  unreadable: "unreadable",
+  untrusted: "untrusted",
+} as const;
+export type DenoConfigRejection = (typeof DENO_CONFIG_REJECTION)[keyof typeof DENO_CONFIG_REJECTION];
+
+export const DENO_CONFIG_STATE = {
+  none: "none",
+  usable: "usable",
+  rejected: "rejected",
+} as const;
+
+/**
+ * DENOC-003: what a notebook directory's project config is. `rejected` means a deno.json(c) exists at `path`
+ * (the nearest one, found without the trust check) but cannot be used, and `reason` says why.
+ */
+export type DenoConfigStatus =
+  | { state: typeof DENO_CONFIG_STATE.none }
+  | { state: typeof DENO_CONFIG_STATE.usable; project: DenoProject }
+  | { state: typeof DENO_CONFIG_STATE.rejected; path: string; reason: string; cause: DenoConfigRejection };
+
+/** The nearest deno.json(c) at or above `startDir`, with no trust check. */
+function nearestConfigIgnoringTrust(startDir: string): string | null {
+  for (let at = resolve(startDir);; at = dirname(at)) {
+    for (const name of DENO_CONFIG_NAMES) {
+      const candidate = join(at, name);
+      if (existsSync(candidate)) return candidate;
+    }
+    if (dirname(at) === at) return null;
+  }
+}
+
+/** DENOC-003: like loadDenoProject, but a config that is there and unusable is reported, not hidden or thrown. */
+export function denoConfigStatus(notebookDir: string): DenoConfigStatus {
+  const nearest = nearestConfigIgnoringTrust(notebookDir);
+  if (nearest === null) return { state: DENO_CONFIG_STATE.none };
+  if (findDenoConfig(notebookDir) !== nearest) {
+    return {
+      state: DENO_CONFIG_STATE.rejected,
+      path: nearest,
+      cause: DENO_CONFIG_REJECTION.untrusted,
+      reason: "it is in a directory that is not owned by this user or root, or is writable by group or other",
+    };
+  }
+  try {
+    const config = parseJsonc(readFileSync(nearest, "utf8"));
+    return { state: DENO_CONFIG_STATE.usable, project: { configPath: nearest, transform: transformOptionsFromConfig(config) } };
+  } catch (err) {
+    return {
+      state: DENO_CONFIG_STATE.rejected,
+      path: nearest,
+      cause: DENO_CONFIG_REJECTION.unreadable,
+      reason: err instanceof Error ? err.message : String(err),
+    };
+  }
 }

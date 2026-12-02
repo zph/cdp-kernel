@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { createJupyter, escapeHTML, isJpg, isPng, type DisplayHost, type Jupyter } from "../runtime/display.mjs";
+import { createJupyter, denoJupyterNamespace, escapeHTML, isJpg, isPng, type DisplayHost, type Jupyter } from "../runtime/display.mjs";
 
 interface Sent {
   msgType: string;
@@ -505,4 +505,16 @@ test("jupyter.result refuses an empty name and values that aren't JSON (#456)", 
     assert.throws(() => jupyter.namespace.result(name, value), TypeError, name);
   }
   assert.deepEqual(sent, []);
+});
+
+test("DENOC-010 broadcast returns a promise", async () => {
+  const { jupyter, sent } = setup();
+  const deno = denoJupyterNamespace(jupyter.namespace);
+  const returned = deno.broadcast("display_data", { data: {}, metadata: {} });
+  assert.ok(returned instanceof Promise);
+  await returned;
+  assert.deepEqual(sent.map((s) => s.msgType), ["display_data"]);
+  assert.deepEqual(Object.keys(deno), Object.keys(jupyter.namespace));
+  assert.equal(deno.signal, jupyter.namespace.signal, "getters still read through");
+  assert.equal(jupyter.namespace.broadcast("display_data", {}), undefined, "the jupyter global keeps its synchronous broadcast");
 });

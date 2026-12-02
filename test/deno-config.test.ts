@@ -1,9 +1,9 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { findDenoConfig, loadDenoProject, parseJsonc, transformOptionsFromConfig } from "../src/deno-config.ts";
+import { DENO_CONFIG_REJECTION, DENO_CONFIG_STATE, denoConfigStatus, findDenoConfig, loadDenoProject, parseJsonc, transformOptionsFromConfig } from "../src/deno-config.ts";
 
 function tempDir(t: { after: (fn: () => void) => void }): string {
   const dir = mkdtempSync(join(tmpdir(), "cdpk-denocfg-"));
@@ -121,4 +121,36 @@ test("loadDenoProject reports a broken config with its path", (t) => {
   assert.throws(() => loadDenoProject(root), (err: unknown) => {
     return err instanceof Error && err.message.includes(join(root, "deno.json"));
   });
+});
+
+test("DENOC-003 denoConfigStatus says none, usable, or rejected with the path and why", (t) => {
+  const good = mkdtempSync(join(tmpdir(), "cdpk-status-good-"));
+  t.after(() => rmSync(good, { recursive: true, force: true }));
+  writeFileSync(join(good, "deno.json"), JSON.stringify({ compilerOptions: { experimentalDecorators: true } }));
+  const usable = denoConfigStatus(good);
+  assert.equal(usable.state, DENO_CONFIG_STATE.usable);
+  if (usable.state === DENO_CONFIG_STATE.usable) assert.deepEqual(usable.project.transform, { experimentalDecorators: true });
+
+  const bad = mkdtempSync(join(tmpdir(), "cdpk-status-bad-"));
+  t.after(() => rmSync(bad, { recursive: true, force: true }));
+  writeFileSync(join(bad, "deno.json"), "<<<<<<< HEAD");
+  const rejected = denoConfigStatus(bad);
+  assert.equal(rejected.state, DENO_CONFIG_STATE.rejected);
+  if (rejected.state === DENO_CONFIG_STATE.rejected) {
+    assert.equal(rejected.path, join(bad, "deno.json"));
+    assert.equal(rejected.cause, DENO_CONFIG_REJECTION.unreadable);
+    assert.ok(rejected.reason.length > 0);
+  }
+
+  const open = mkdtempSync(join(tmpdir(), "cdpk-status-open-"));
+  t.after(() => rmSync(open, { recursive: true, force: true }));
+  writeFileSync(join(open, "deno.json"), "{}");
+  chmodSync(open, 0o777);
+  const untrusted = denoConfigStatus(open);
+  assert.equal(untrusted.state, DENO_CONFIG_STATE.rejected);
+  if (untrusted.state === DENO_CONFIG_STATE.rejected) {
+    assert.equal(untrusted.path, join(open, "deno.json"));
+    assert.equal(untrusted.cause, DENO_CONFIG_REJECTION.untrusted);
+  }
+  assert.equal(findDenoConfig(open), null, "findDenoConfig still treats it as no config");
 });

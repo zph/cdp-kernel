@@ -110,9 +110,15 @@ it ran out of memory, or it crashed. The next cell starts a fresh one, so
 variables and imports from earlier cells are gone. Run the notebook again
 from the top.
 
+On Bun, the next cell instead starts a Bun with the plain-data variables
+restored from a checkpoint, and a notice names what was restored and lost
+([When Bun stops](integration-bun.md#when-bun-stops)).
+
 On Bun, workerd and celld, interrupting a cell that's busy computing (not
-awaiting) has the same effect, with its own notice: "was busy and can't be
-interrupted in place, so it was stopped". See [Known gaps](known-gaps.md).
+awaiting) stops the runtime the same way, with its own notice: "was busy and
+can't be interrupted in place, so it was stopped". Bun then restores from a
+checkpoint as above; workerd and celld start empty. See
+[Known gaps](known-gaps.md).
 
 ## Packages: wrong version, or a broken install
 

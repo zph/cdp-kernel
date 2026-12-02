@@ -502,7 +502,7 @@ New since the first compile:
   drop `awaitPromise`, async ones return a promise the target holds, and
   side-effect-free lookups use plain evaluates.
 - **The in-process backends are less faithful.** On Bun, workerd and celld,
-  a busy-cell interrupt restarts the runtime and loses state, top-level
+  a busy-cell interrupt restarts the runtime (Bun now restores plain-data state from a checkpoint; the others lose it), top-level
   declarations are `globalThis` properties, and only a trailing expression
   shows a result.
 - **workerd needs `--experimental`** for `UnsafeEval`, and its cells share

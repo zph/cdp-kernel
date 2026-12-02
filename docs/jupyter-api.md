@@ -41,6 +41,7 @@ at the end.
 | Member | What it does |
 | --- | --- |
 | [`jupyter.signal`](#stopping-on-interrupt-jupyter-signal) | An `AbortSignal` that an interrupt aborts, so a waiting cell can stop. Not in Deno. |
+| [`jupyter.rollback(options?)`, `jupyter.checkpoints()`](#undoing-a-failed-cell-jupyter-rollback) | Bun only: restore the bindings from before a failed cell, and list the kept checkpoints. |
 | [`prompt()`, `confirm()`](#asking-for-input-prompt-and-confirm) | Globals, not members: ask for a line of input or a yes/no answer, and wait for it. |
 | `jupyter.comm`, `jupyter.widget` | Comms, and interactive [anywidget](https://anywidget.dev) widgets: see [Widgets and comms](widgets.md) and the [widget model](widgets-reference.md#widget-model). Not in Deno. |
 
@@ -779,6 +780,38 @@ accept it as is: `fetch(url, { signal: jupyter.signal })`,
   celld and the browser target, where an interrupted cell's pending work
   keeps running.
 
+### Undoing a failed cell: `jupyter.rollback`
+
+On Bun only, the kernel keeps a checkpoint of your bindings before and
+after each cell. When a cell fails, its stderr says what it added and
+changed. To put the bindings back as they were before it ran:
+
+```ts
+await jupyter.rollback();                       // before the most recent failed cell
+await jupyter.rollback({ to: 4 });              // before cell [4], if still kept
+await jupyter.rollback({ keep: ["progress"] }); // leave these bindings as they are
+```
+
+Plain data is restored as a fresh copy and deleted bindings come back;
+functions, class instances, clients and other non-plain values are
+reassigned as the same live object, so changes made through them aren't
+undone. It doesn't undo anything outside the notebook. The report lists
+`restored`, `removed`, `referenceOnly`, `kept`, `cleared` (the calling
+cell's declared names set to `undefined`), `blocked` (`{ name, reason }`)
+and `lost`. After a successful rollback the calling cell's own checkpoint
+is replaced with the restored state, so a retry cell that begins with
+`await jupyter.rollback()` and fails again restores the same clean state.
+After a runtime death, copies are restored and live references are
+reported in `lost`. A cell counts as failed when it threw, was killed by an
+interrupt while running, or its runtime died. `await jupyter.checkpoints()` lists the kept checkpoints (`count`,
+`phase`, `failed`, `names`, `referenceOnly`, `bytes`). Both throw when
+checkpoints are off (`--no-checkpoints`) or the checkpoint isn't kept;
+`rollback` also throws, changing nothing, when a copy can't be
+deserialized, and `keep: [...]` skips it. The
+other runtimes have neither. See
+[Checkpoints and rollback](integration-bun.md#checkpoints-and-rollback) and
+the [reference](jupyter-reference.md#jupyter-rollback-options).
+
 ## Notebooks as programs
 
 A notebook run with parameters, publishing results by name, and reading or running other notebooks. Not in Deno.
@@ -939,6 +972,7 @@ Everything on this page works on every runtime, except:
 | Native-add-on packages (Polars, canvas) | yes | yes | no |
 | `jupyter.sql` | yes | yes | no |
 | `jupyter.chart` | yes | yes | no |
+| `jupyter.rollback`, `jupyter.checkpoints` | no | yes | no |
 
 What counts as a cell's result also differs slightly on Bun, workerd and
 celld: only an expression statement at the very end of the cell is a

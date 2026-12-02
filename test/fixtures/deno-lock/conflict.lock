@@ -1,0 +1,8 @@
+{
+  "version": "3",
+<<<<<<< HEAD
+  "remote": {"https://x/a.ts": "aa"}
+=======
+  "remote": {"https://x/a.ts": "bb"}
+>>>>>>> branch
+}

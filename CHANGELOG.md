@@ -6,6 +6,66 @@ Issue and pull request numbers refer to
 
 ## Unreleased
 
+- workerd: the kernel keeps trying to reach a starting workerd until the 60 s
+  start deadline, instead of giving up after 200 attempts (about 10 s), which
+  failed on a loaded machine.
+- Bun, Deno compatibility: a `deno.json` that can't be used now fails remote
+  imports instead of running without the lockfile; `install --name deno` is
+  guarded like `--as-deno`; the Bun version is checked on every runtime start;
+  `uninstall --as-deno` restores the saved kernelspec before removing its own;
+  remote fetches time out after 60 s; every installed npm version must match the
+  lockfile. `deno-corpus-check` checks helper modules' bare and `node:` imports,
+  follows symlinked notebooks, and `deno-prefetch` fails on a dynamic import it
+  could not fetch.
+- Bun: if the descendant snapshot taken before a cell failed, an interrupt no
+  longer sends `SIGINT` to any descendant (BUNK-037).
+- Bun: Deno compatibility mode runs existing `deno jupyter` notebooks that use supported features
+  without edits. `kernel --runtime bun --deno-compat` turns it on;
+  `install --runtime bun --as-deno [--force]` installs it as the `deno`
+  kernelspec (the replaced one is saved, and `uninstall --as-deno` restores
+  it). It adds import maps and scopes from `deno.json`, `https:` and `jsr:`
+  imports with a disk cache and lockfile integrity checks, `npm:` at the
+  lockfile's versions, JSON imports, and a `Deno` namespace (unimplemented
+  members throw an error naming them). It refuses to start on an untested Bun
+  unless `--allow-untested-bun` is given. See
+  [Deno compatibility mode](https://cdp-kernel.org/docs/integration-bun#deno-compatibility-mode).
+- New make targets check a collection of Jupyter notebooks without running it:
+  `deno-corpus-scan`, `deno-corpus-check`, `deno-prefetch`, `deno-diff`
+  (against Deno 2.1.10), `e2e-deno` and the opt-in `deno-online-dax`.
+  `make verify` now includes `e2e-deno`.
+- Bun: an interrupt no longer sends `SIGINT` to processes an earlier cell
+  started (a port-forward, say), only to those the interrupted cell started
+  (BUNK-037).
+- Bun: the kernel keeps checkpoints of your top-level bindings before and
+  after each cell, in the kernel host's memory only. After a failed cell,
+  `await jupyter.rollback({ to?, keep? })` puts the bindings back as they
+  were before it (the report lists `restored`, `removed`, `referenceOnly`,
+  `kept`, `cleared`, `blocked` and `lost`), and `await jupyter.checkpoints()`
+  lists what is kept. `--no-checkpoints` installs a separate kernelspec
+  without them. See [Checkpoints and rollback](https://cdp-kernel.org/docs/integration-bun#checkpoints-and-rollback).
+- Bun: when Bun exits, crashes or is stopped to interrupt a busy cell, the
+  next Bun starts with the plain-data bindings restored, and a stderr notice
+  (metadata `cdp_kernel: { state_reset, reason, runtime, restored, lost }`)
+  names what was restored and what was lost. The cell's reply is
+  `RuntimeExited`, naming the exit code or signal, and its exit note carries
+  `runtime_exited` instead of `state_reset`.
+- Bun: an interrupt sends `SIGINT` to the processes Bun started and aborts
+  `jupyter.signal`; an awaiting cell ends as `Interrupted`, and a cell still
+  busy after 500 ms gets Bun's process group killed and restored.
+- Bun: output no longer gets lost or reordered. Everything written before a
+  cell ends, or before Bun dies, is published before the reply, in the order
+  written; output written after a cell ends is published under that cell and
+  replayed at the start of the next one (up to 1 MiB). Large outputs and
+  look-alike marker text no longer stall the kernel.
+- Bun: a cell that throws any value, an uncaught exception or unhandled
+  rejection, an unformattable result, or a declaration that shadows a runtime
+  global (`Buffer`, `process`, `JSON`, ...) no longer leaves the kernel
+  without a reply; an object-literal cell that fails runs once, not twice;
+  `stop_on_error` aborts queued cells.
+- Bun is started with `--no-install`: a bare import of a package that isn't
+  installed fails instead of being fetched from a registry. `npm:` imports
+  still install.
+
 ## 0.16.0 (2026-11-26)
 
 - In the browser kernel, `jupyter.sql` no longer hangs when DuckDB's

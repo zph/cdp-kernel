@@ -113,6 +113,19 @@ export interface DenoShim {
 }
 
 export function denoError<E>(err: E): E | NotFound | AlreadyExists | PermissionDenied | IsADirectory | NotADirectory;
-export function createDenoShim(options: { jupyter: unknown }): DenoShim;
+export const SHIM_TARGET: { readonly node: "node"; readonly bunCompat: "bun-compat" };
+/** Ends every stub's message: `Deno.<member> is not supported on the Bun kernel`. */
+export const NOT_SUPPORTED_SUFFIX: string;
+/** The bun-compat `Deno` namespace: Deno 2.1.10 semantics, throwing stubs for unimplemented members. */
+export type BunCompatDenoShim = { [member: string]: any };
+export function createDenoShim(options: {
+  jupyter: unknown;
+  target: "bun-compat";
+  command?: new (command: string | URL, options?: any) => unknown;
+  mainModule?: string;
+}): BunCompatDenoShim;
+export function createDenoShim(options: { jupyter: unknown; target?: "node" }): DenoShim;
+/** The paths in `members` (default: all oracle members) that `shim` really implements rather than stubs. */
+export function realMemberPaths(shim: object, members?: readonly string[]): string[];
 /** Adds the cause to "Deno.x is not a function" when `shim` lacks `x`. */
 export function explainMissing(message: string, shim: object): string;

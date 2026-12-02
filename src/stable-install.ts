@@ -10,9 +10,9 @@
 //   - stablePackage: copy the installed package, with the dependencies it
 //     resolves at run time, to <jupyter data dir>/cdp-kernel/<version>/.
 
-import { copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync } from "node:fs";
+import { closeSync, copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, rmSync, statSync } from "node:fs";
 import { homedir, platform as osPlatform } from "node:os";
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import process from "node:process";
 import { isInsideNodeModules, type Origin } from "./package.ts";
 
@@ -29,6 +29,58 @@ export function jupyterDataDir(
   if (platform === "win32") return resolve(env.APPDATA ?? home, "jupyter");
   if (platform === "darwin") return join(home, "Library", "Jupyter");
   return resolve(env.XDG_DATA_HOME ?? join(home, ".local", "share"), "jupyter");
+}
+
+const KERNELS_SUBDIR = "kernels";
+const ENV_DATA_SUBDIR = join("share", "jupyter");
+const SYSTEM_DATA_DIRS = ["/usr/local/share/jupyter", "/usr/share/jupyter"];
+const SAVED_KERNELSPECS_SUBDIR = "replaced-kernelspecs";
+const SHEBANG = "#!";
+
+/**
+ * DENOC-015: every directory Jupyter searches for kernelspecs (`<dir>/kernels/<name>`), highest priority first:
+ * JUPYTER_PATH entries, the user data dir, the active environment's data dir (CONDA_PREFIX, VIRTUAL_ENV) and the
+ * system dirs. The same order as jupyter_core's `jupyter_path()`.
+ */
+export function jupyterSearchDirs(
+  env: Record<string, string | undefined> = process.env,
+  platform: string = osPlatform(),
+  home: string = homedir(),
+): string[] {
+  const fromPath = (env.JUPYTER_PATH ?? "").split(delimiter).filter((entry) => entry !== "").map((entry) => resolve(entry));
+  const envPrefix = env.CONDA_PREFIX || env.VIRTUAL_ENV;
+  const envDir = envPrefix ? [join(envPrefix, ENV_DATA_SUBDIR)] : [];
+  const system = platform === "win32" ? [join(env.PROGRAMDATA ?? "C:\\ProgramData", "jupyter")] : SYSTEM_DATA_DIRS;
+  return [...new Set([...fromPath, jupyterDataDir(env, platform, home), ...envDir, ...system])];
+}
+
+/** `<dir>/kernels/<name>` for a Jupyter data dir. */
+export function kernelspecPath(dataDir: string, name: string): string {
+  return join(dataDir, KERNELS_SUBDIR, name);
+}
+
+/** N9: where `install --as-deno --force` keeps the `deno` kernelspec it replaced; outside kernels/, so Jupyter does not list it. */
+export function savedKernelspecDir(dataDir: string, name: string): string {
+  return join(stableRoot(dataDir), SAVED_KERNELSPECS_SUBDIR, name);
+}
+
+/** N4: launchers that choose a Deno per directory; the file's first bytes (`#!`) mark any other script. */
+export const VERSION_MANAGER_SHIM_PATTERNS: readonly RegExp[] = [/\/shims\//, /[\\/]\.volta[\\/]bin[\\/]/, /[\\/]\.asdf[\\/]/, /[\\/]mise[\\/]/];
+
+export function isVersionManagerLauncher(argv0: string): boolean {
+  if (VERSION_MANAGER_SHIM_PATTERNS.some((pattern) => pattern.test(argv0))) return true;
+  let fd: number | undefined;
+  try {
+    fd = openSync(argv0, "r");
+    const head = Buffer.alloc(SHEBANG.length);
+    readSync(fd, head, 0, head.length, 0);
+    return head.toString("latin1") === SHEBANG;
+  } catch {
+    // Not a readable file (a bare name found on PATH, say): no evidence it is a launcher.
+    return false;
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
 }
 
 /** Where stable copies of the package go. */

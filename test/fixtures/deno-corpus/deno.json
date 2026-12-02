@@ -1,0 +1,12 @@
+{
+  "imports": {
+    "@lib/": "./helpers/",
+    "dax": "jsr:@david/dax@0.42.0",
+    "std/": "https://deno.land/std@0.207.0/"
+  },
+  "scopes": {
+    "https://example.com/lib/": {
+      "dep": "https://example.com/lib/dep.ts"
+    }
+  }
+}

@@ -23,6 +23,7 @@
 // its pages show the change (run the cell again to match).
 
 import { encodeRow, encodeValue } from "./table.mjs";
+import { Array, Error, JSON, Map, Math, Number, String, crypto } from "./primordials.mjs"; // BUNK-035
 
 export const PAGE_TARGET = "ganymede.table.v1";
 export const KEEP = 16;

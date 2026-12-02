@@ -23,11 +23,17 @@ export interface KernelTarget {
   /** Turns a cell into the script evaluate() takes. */
   transform(code: string, options: CellTransformOptions): string;
   /** Runs a transformed cell. Rejects with Interrupted after interrupt(). */
-  evaluate(script: string): Promise<EvaluateResult>;
+  /** `context.cell` is the kernel's sequence number for the cell, which late output names (BUNK-026). */
+  evaluate(script: string, context?: CellContext): Promise<EvaluateResult>;
   interrupt(): Promise<void>;
   /** Resolves once all output and messages sent so far have been delivered. */
   flush(): Promise<void>;
-  broadcastResult(executionCount: number, result: RemoteObject): Promise<void>;
+  /** A result that can't be formatted comes back as `{ error }` instead of an error message (BUNK-033). */
+  broadcastResult(executionCount: number, result: RemoteObject): Promise<void | { error: ResultError }>;
+  /** Output arriving while no cell runs is late output, held for the next cell (BUNK-026). */
+  readonly holdsLateOutput?: boolean;
+  /** BUNK-039: interrupt() is forwarded even when no cell runs, as the runtime may be busy with a leftover. */
+  readonly interruptsWhenIdle?: boolean;
   /** A value's MIME bundle, as a cell's result would show it: for user_expressions (#340). */
   format(value: RemoteObject): Promise<CdpParams>;
   dispatchComm(
@@ -51,7 +57,25 @@ export interface KernelTarget {
   releaseResults?(): Promise<void>;
   /** The target process's memory and CPU time, for usage_request (#409). */
   usage?(): Promise<TargetUsage>;
+  /** BUNK-001, BUNK-042: takes the pre-cell checkpoint, complete before the cell's code is sent. */
+  beforeCell?(cell: CellInfo): Promise<CellNotice[]>;
+  /** BUNK-002, BUNK-011, BUNK-042: takes the post-cell checkpoint; for a failed cell, returns the failure notice. */
+  afterCell?(cell: CellInfo, status: "ok" | "error"): Promise<CellNotice[]>;
+  /** BUNK-019..021, BUNK-041: what this runtime got back from the previous one's checkpoint. */
+  readonly restored?: RestoreReport;
+  /** BUNK-021: the target restores state after a death, so the kernel tells the user what came back. */
+  readonly restoresState?: boolean;
   kill(): void;
+}
+
+/** BUNK-021: what a new runtime restored from the newest checkpoint, and what it could not. */
+export interface RestoreReport {
+  from: { count: number | null; phase: "pre" | "post"; cellStatus: "ok" | "error" | "died" | null } | null;
+  restored: string[];
+  /** `cell`: the executionCount that last assigned the name; null for a silent request or a timer. */
+  lost: { name: string; cell: number | null }[];
+  /** BUNK-041: why the restore was abandoned for a clean runtime. */
+  failure?: string;
 }
 
 /** What a target measured of its own process; a field it can't measure is left out (#409). */
@@ -117,16 +141,58 @@ export function isTargetMessage(value: unknown): value is TargetMessage {
 export type ExitReason = "interrupt" | "exit";
 
 export interface TargetEvents {
-  stream(name: "stdout" | "stderr", text: string): void;
+  /** `owned`: the active request wrote it itself, so it belongs to that request even when silent (BUNK-026). */
+  stream(name: "stdout" | "stderr", text: string, owned?: boolean): void;
   message(msg: TargetMessage): void;
   /**
    * `note` says why, when the target was stopped on purpose. `reason` is
    * `"interrupt"` when an interrupt stopped a busy target, and `"exit"`
    * (the default) for any other end.
    */
-  exit(code: number | null, note?: string, reason?: ExitReason): void;
+  exit(code: number | null, note?: string, reason?: ExitReason, signal?: string | null): void;
+  /** Output a cell wrote after its reply, or while another cell ran: `cell` is its CellContext.cell (BUNK-026). */
+  late?(cell: number, name: "stdout" | "stderr", text: string): void;
+}
+
+/** Which cell an evaluate belongs to. */
+export interface CellContext {
+  cell: number;
+  executionCount: number | null;
+}
+
+/** The cell a checkpoint belongs to. */
+export interface CellInfo {
+  seq: number;
+  executionCount: number;
+}
+
+/** A line the kernel publishes on stderr for a cell, with the metadata a frontend can read. */
+export interface CellNotice {
+  text: string;
+  metadata?: CdpParams;
+}
+
+/** What broadcastResult reports when the result can't be shown. */
+export interface ResultError {
+  ename: string;
+  evalue: string;
+  traceback: string[];
 }
 
 export class Interrupted extends Error {
   override name = "Interrupted";
+}
+
+/** BUNK-018: the runtime ended while a request was in flight, other than by an interrupt. */
+export class RuntimeExited extends Error {
+  override name = "RuntimeExited";
+  readonly runtime: string;
+  readonly code: number | null;
+  readonly signal: string | null;
+  constructor(runtime: string, code: number | null, signal: string | null) {
+    super(signal ? `${runtime} was killed by ${signal}` : `${runtime} exited with code ${code}`);
+    this.runtime = runtime;
+    this.code = code;
+    this.signal = signal;
+  }
 }

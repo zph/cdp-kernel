@@ -49,6 +49,7 @@
     "dist/",
     "runtime/*.mjs",
     "runtime/*.d.mts",
+    "runtime/*.toml",
     "THIRD-PARTY-NOTICES"
   ],
   "publishConfig": {

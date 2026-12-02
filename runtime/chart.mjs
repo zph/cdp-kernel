@@ -13,6 +13,8 @@
 //
 // No static imports: this file must load in every target.
 
+import { Array, Date, Math, Number, Object, Promise, RegExp, Set, String } from "./primordials.mjs"; // BUNK-035
+
 export const VEGA = "npm:vega@6";
 export const VEGA_LITE = "npm:vega-lite@6";
 export const LINKEDOM = "npm:linkedom@0.18";

@@ -602,16 +602,21 @@ def checks(runtime, workdir, offline):
         assert "state" in result_of(out)["text/plain"], out
 
     def interrupt_busy_restarts(s):
-        # A busy Bun can't be reached, so interrupt stops it: the cell ends,
-        # the user is told, and the next cell runs in a fresh Bun without the
-        # earlier state (docs/known-gaps.md).
+        # A busy runtime can't be reached, so interrupt stops it: the cell
+        # ends, the user is told, and the next cell runs in a fresh runtime.
+        # Only Bun checkpoints, so only Bun gets the newest checkpoint's deep
+        # copies restored (BUNK-019, BUNK-039); workerd starts empty.
         s.run("globalThis.kept = 'state'")
         reply, out = interrupt_cell(s, "while (true) {}")
         assert reply["status"] == "error" and reply["ename"] == "Interrupted", reply
         assert "can't be interrupted in place" in text_of(out), out
         reply, out = s.run("typeof kept")
         assert reply["status"] == "ok", reply
-        assert "undefined" in result_of(out)["text/plain"], out
+        if runtime == "bun":
+            assert "restored" in text_of(out) and "kept" in text_of(out), out
+            assert "string" in result_of(out)["text/plain"], out
+        else:
+            assert "undefined" in result_of(out)["text/plain"], out
 
     def exit_restarts(s):
         # process.exit() ends the target despite the attached inspector, and

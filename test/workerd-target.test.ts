@@ -411,3 +411,13 @@ test("a driver message that isn't JSON stops the target instead of throwing out 
   assert.doesNotThrow(() => deliver("not json"));
   assert.equal(stopped, true, "the runtime was stopped");
 });
+
+test("BUNK-033: a result that can't be formatted comes back as the cell's error, not a separate error message", { skip }, async (t) => {
+  const { target, events, run } = await launch(t);
+  const { result } = await run('({ [Symbol.for("Jupyter.display")]() { throw new Error("fmt") } })');
+  const shown = await target.broadcastResult(1, result);
+  assert.ok(shown && "error" in shown, "broadcastResult reported no error");
+  assert.match(shown.error.evalue, /fmt/);
+  await target.flush();
+  assert.ok(!events.some((e) => "message" in e && e.message.kind === "iopub" && e.message.msg_type === "error"), "an error message was broadcast too");
+});

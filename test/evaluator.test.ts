@@ -3,7 +3,7 @@
 // test/bun-target.test.ts against a real Bun.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { createHandler, type EvaluatorShim, propertyNames } from "../runtime/evaluator.mjs";
+import { createHandler, EVAL_NAMES_TAG, type EvaluatorShim, propertyNames } from "../runtime/evaluator.mjs";
 
 function harness(evaluate: (code: string) => unknown) {
   const broadcast: { count: number; value: unknown }[] = [];
@@ -139,4 +139,87 @@ test("props resolves the path through the shim when it can, so getters don't run
   assert.deepEqual(await handle({ op: "props", expr: "lazy" }), { names: [] });
   assert.deepEqual(await handle({ op: "props", expr: "missing" }), { names: [] });
   assert.equal(evaluated, 0, "nothing was evaluated");
+});
+
+
+// BUNK-038 (P1b review M4): an abort names the cell the interrupt was for. An
+// abort that arrives after that cell finished and the next began must not end
+// the next one, nor abort its jupyter.signal.
+test("BUNK-038: abort ends only the cell it names", async () => {
+  const ended: unknown[] = [];
+  const aborted: boolean[] = [];
+  let active: unknown = null;
+  const shim = {
+    broadcastResult: () => undefined,
+    describeError: () => '{"name":"Error","message":"","stack":""}',
+    commDispatch: () => Promise.resolve(false),
+    barrier: () => 0,
+    inspectPath: () => null,
+    beginCell: (token: unknown) => {
+      active = token;
+      return new Promise(() => {});
+    },
+    endCell: (token: unknown) => void ended.push(token),
+    isCellActive: (token: unknown) => token === active,
+    abortSignal: (cellRunning: boolean) => void aborted.push(cellRunning),
+  } as unknown as EvaluatorShim;
+  const handle = createHandler(shim, () => new Promise(() => {}));
+  void handle({ op: "eval", code: "", cell: 2, executionCount: 2 });
+  await handle({ op: "abort", cell: 1 });
+  assert.deepEqual(ended, [], "a stale abort ended the running cell");
+  assert.deepEqual(aborted, [false], "a stale abort aborted the running cell's signal");
+  await handle({ op: "abort", cell: 2 });
+  assert.equal(ended.length, 1);
+  assert.equal((ended[0] as { cell: number }).cell, 2);
+  assert.deepEqual(aborted, [false, true]);
+});
+
+
+function tokenHarness() {
+  const tokens: { cell: unknown; executionCount: unknown; names: unknown }[] = [];
+  const errors: string[] = [];
+  const shim: EvaluatorShim = {
+    broadcastResult: () => {},
+    describeError: () => "{}",
+    commDispatch: () => Promise.resolve(false),
+    barrier: () => 0,
+    inspectPath: () => null,
+    beginCell: (token) => {
+      tokens.push(token as never);
+      return new Promise<never>(() => {});
+    },
+    logError: (text) => void errors.push(text),
+  };
+  return { handle: createHandler(shim, () => Promise.resolve(undefined)), tokens, errors };
+}
+
+test("BUNK-012: eval token names come only from line 1; a later-line tag is ignored; malformed -> []", async () => {
+  const first = `var a, b; (async () => { 'use strict'; /*${EVAL_NAMES_TAG}["a","b"]*/\ncode\n})()`;
+  const later = `(async () => { /*${EVAL_NAMES_TAG}["real"]*/\n"/*${EVAL_NAMES_TAG}[\\"evil\\"]*/"\n})()`;
+  const forged = `(async () => {})()\n/*${EVAL_NAMES_TAG}["forged"]*/`;
+  const malformed = `(async () => {})() /*${EVAL_NAMES_TAG}[oops]*/`;
+  const h = tokenHarness();
+  for (const code of [first, later, forged, malformed]) await h.handle({ op: "eval", cell: 1, executionCount: 2, code });
+  assert.deepEqual(h.tokens.map((t) => t.names), [["a", "b"], ["real"], [], []]);
+  assert.deepEqual(h.tokens.map((t) => t.executionCount), [2, 2, 2, 2]);
+  assert.equal(h.errors.length, 2, "forged and malformed tags are logged");
+});
+
+test("BUNK-012: checkpoint, restore and callReply go to the shim; callReply has no reply", async () => {
+  const calls: string[] = [];
+  const shim = {
+    broadcastResult: () => {},
+    describeError: () => "{}",
+    commDispatch: () => Promise.resolve(false),
+    barrier: () => 0,
+    inspectPath: () => null,
+    checkpoint: (r: { id: number }) => (calls.push(`checkpoint ${r.id}`), { bindings: [], binary: new Uint8Array(0) }),
+    restore: (r: { id: number }) => (calls.push(`restore ${r.id}`), { restored: [], lost: [] }),
+    callReply: (r: { call: number }) => void calls.push(`callReply ${r.call}`),
+  } as unknown as EvaluatorShim;
+  const handle = createHandler(shim);
+  assert.deepEqual(await handle({ op: "checkpoint", id: 1 }), { bindings: [], binary: new Uint8Array(0) });
+  assert.deepEqual(await handle({ op: "restore", id: 2 }), { restored: [], lost: [] });
+  assert.equal(await handle({ op: "callReply", call: 3 }), undefined);
+  assert.deepEqual(calls, ["checkpoint 1", "restore 2", "callReply 3"]);
 });

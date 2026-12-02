@@ -25,6 +25,7 @@ import { createSql } from "./sql.mjs";
 import { createChart } from "./chart.mjs";
 import { isTableLike, pageTable, tableBundle, tableSource } from "./table.mjs";
 import { createTablePager } from "./table-paging.mjs";
+import { AbortController, Array, Date, Error, JSON, Map, Number, Object, Promise, Set, String, Uint8Array } from "./primordials.mjs"; // BUNK-035
 
 export const $display = Symbol.for("Jupyter.display");
 
@@ -308,6 +309,10 @@ function deepFreeze(value) {
   return value;
 }
 
+const CHECKPOINTS_UNAVAILABLE = "checkpoints are only available on the Bun runtime";
+const CALL_ROLLBACK = "rollback";
+const CALL_LIST = "list";
+
 export function createJupyter(host) {
   async function format(obj) {
     return await formatNow(obj);
@@ -384,7 +389,7 @@ export function createJupyter(host) {
     });
   }
 
-  async function broadcastResult(executionCount, result) {
+  async function broadcastResult(executionCount, result, { reportError = true } = {}) {
     if (result === undefined) return;
     try {
       broadcast("execute_result", {
@@ -395,11 +400,14 @@ export function createJupyter(host) {
         transient: {},
       });
     } catch (err) {
-      broadcast("error", {
+      const error = {
         ename: err instanceof Error ? err.name : "Error",
         evalue: err instanceof Error ? err.message : String(err),
         traceback: err instanceof Error && err.stack ? err.stack.split("\n") : [],
-      });
+      };
+      // BUNK-033: the Bun target completes the cell with this error instead.
+      if (reportError) broadcast("error", error);
+      return { error };
     }
   }
 
@@ -529,8 +537,20 @@ export function createJupyter(host) {
     }
   }
 
+  // BUNK-012/016: only the Bun runtime has checkpoints.
+  const checkpointCall = (op, options) => {
+    if (typeof host.checkpointCall !== "function") throw new Error(CHECKPOINTS_UNAVAILABLE);
+    return host.checkpointCall(op, options);
+  };
+
   return {
     namespace: {
+      async rollback(options) {
+        return await checkpointCall(CALL_ROLLBACK, options);
+      },
+      async checkpoints() {
+        return await checkpointCall(CALL_LIST, undefined);
+      },
       get signal() {
         return current.signal;
       },
@@ -567,4 +587,22 @@ export function createJupyter(host) {
     startCell,
     abortSignal,
   };
+}
+
+/**
+ * DENOC-010: `Deno.jupyter` on the Bun compat runtime. The same members as `namespace` (getters included),
+ * but `broadcast` returns a resolved Promise, as Deno's does.
+ */
+export function denoJupyterNamespace(namespace) {
+  return Object.defineProperties({}, {
+    ...Object.getOwnPropertyDescriptors(namespace),
+    broadcast: {
+      value: async (...args) => {
+        namespace.broadcast(...args);
+      },
+      enumerable: true,
+      configurable: true,
+      writable: true,
+    },
+  });
 }

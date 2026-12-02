@@ -3,8 +3,10 @@
 // decides how the value is found (src/target.ts: CDP's throwOnSideEffect;
 // in-process targets: resolvePath, below).
 //
-// No imports: this file must load in every target. `inspect` (util.inspect
+// Imports only primordials.mjs, which loads in every target. `inspect` (util.inspect
 // or Deno.inspect) is passed in.
+
+import { Array, Error, Function, Object, String } from "./primordials.mjs"; // BUNK-035
 
 const PREVIEW_CHARS = 1500;
 const SOURCE_CHARS = 4000;

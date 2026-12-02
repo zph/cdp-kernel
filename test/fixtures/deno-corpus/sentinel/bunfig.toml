@@ -1,0 +1,2 @@
+# A bunfig preload that writes a sentinel if the checker ever starts Bun from here.
+preload = ["./preload.ts"]

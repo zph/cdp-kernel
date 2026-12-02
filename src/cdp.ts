@@ -18,6 +18,8 @@ export interface ExceptionDetails {
   lineNumber: number;
   columnNumber: number;
   exception?: RemoteObject;
+  /** True only for a compile-time SyntaxError (BUNK-032). */
+  syntax?: boolean;
   /** Where it was thrown, with each script's URL (#322). */
   stackTrace?: { callFrames: { functionName: string; url: string; lineNumber: number; columnNumber: number }[] };
 }

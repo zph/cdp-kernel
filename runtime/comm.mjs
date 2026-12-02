@@ -9,6 +9,8 @@
 // anything in the kernel handled them, so the host can answer an unknown
 // target's comm_open with a comm_close, as the protocol asks.
 
+import { Map, crypto } from "./primordials.mjs"; // BUNK-035
+
 class Comm {
   #send;
   #onClosed;

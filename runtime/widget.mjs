@@ -12,6 +12,8 @@
 // with binary values lifted out into message buffers at `buffer_paths`
 // (ipywidgets' _remove_buffers/_put_buffers).
 
+import { Array, Map, Object, Set, Uint8Array } from "./primordials.mjs"; // BUNK-035
+
 export const WIDGET_PROTOCOL_VERSION = "2.1.0";
 const WIDGET_TARGET = "jupyter.widget";
 const CONTROL_TARGET = "jupyter.widget.control";

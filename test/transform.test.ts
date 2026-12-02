@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { CellSyntaxError, loadTypeStripper, objectLiteralCandidate, rewriteModuleSyntax, transformCell } from "../src/transform.ts";
+import { CellSyntaxError, cellImportSpecifiers, EVAL_NAMES_TAG, loadTypeStripper, objectLiteralCandidate, rewriteModuleSyntax, transformCell, transformCellForEval } from "../src/transform.ts";
+import { EVAL_NAMES_TAG as RUNTIME_NAMES_TAG } from "../runtime/evaluator.mjs";
 
 await loadTypeStripper("esbuild");
 
@@ -240,4 +241,48 @@ test("only top-level const becomes let", () => {
   assert.match(body("export const b = 2;"), /^let +b = 2;/);
   assert.match(body("{ const c = 3; }"), /const c = 3/);
   assert.match(body("for (const d of []) {}"), /for \(const d of/);
+});
+
+test("BUNK-012: hoistForEval always ends line 1 with the names tag ([] when empty)", () => {
+  const firstLine = (code: string) => transformCellForEval(code).split("\n")[0];
+  assert.ok(firstLine("1 + 1").endsWith(`/*${EVAL_NAMES_TAG}[]*/`), firstLine("1 + 1"));
+  const line = firstLine("const a = 1; let b; function f() {} class K {} var v = 2; for (var i = 0; i < 1; i++) {}");
+  const names = JSON.parse(/\/\*cdpk:names=(\[.*\])\*\/$/.exec(line)![1]);
+  assert.deepEqual(names.sort(), ["K", "a", "b", "f", "i", "v"]);
+  const cellLine = (code: string) => transformCellForEval(code).split("\n").findIndex((l) => l.includes("marker"));
+  assert.equal(cellLine("marker"), 1, "the tag adds no line: the cell still starts on line 2");
+});
+
+test("BUNK-012: the transform's names tag is the evaluator's", () => {
+  assert.equal(EVAL_NAMES_TAG, RUNTIME_NAMES_TAG);
+});
+
+test("DENOC-017 DENOC-016 cellImportSpecifiers lists static, export-from and literal dynamic imports", () => {
+  const specs = cellImportSpecifiers([
+    'import a from "./a.ts";',
+    'import type { T } from "./types.ts";',
+    'import cfg from "./c.json" with { type: "json" };',
+    'import { m } from "./macro.ts" with { "type": "macro" };',
+    'export { x } from "npm:x@1";',
+    'export * from "jsr:@std/path";',
+    'const d = await import("https://example.com/d.ts");',
+    "const e = await import(`node:fs`);",
+    "const f = await import(name);",
+    'import("./g.ts", { with: { type: "json" } });',
+    "const t: number = 1; export default t;",
+  ].join("\n"));
+  assert.deepEqual(specs, [
+    { specifier: "./a.ts" },
+    { specifier: "./c.json", attributes: { type: "json" } },
+    { specifier: "./macro.ts", attributes: { type: "macro" } },
+    { specifier: "npm:x@1" },
+    { specifier: "jsr:@std/path" },
+    { specifier: "https://example.com/d.ts" },
+    { specifier: "node:fs" },
+    { specifier: "./g.ts", attributes: { type: "json" } },
+  ]);
+});
+
+test("DENOC-016 cellImportSpecifiers throws CellSyntaxError on invalid code", () => {
+  assert.throws(() => cellImportSpecifiers("import {"), CellSyntaxError);
 });

@@ -30,14 +30,14 @@ import { transformCellForEval } from "./transform.ts";
 import { runtimeDir, VERSION } from "./package.ts";
 import { killOnExit } from "./children.ts";
 import { Interrupted, isTargetMessage, type KernelTarget, parseBundle, parseJson, type TargetEvents } from "./target.ts";
-import { type ExitReason, type TargetUsage, withStartTimeout } from "./target-api.ts";
+import { type ExitReason, type ResultError, type TargetUsage, withStartTimeout } from "./target-api.ts";
 import { processesUsage } from "./usage.ts";
 import { connectUnixWebSocket, type WsChannel } from "./ws-client.ts";
 import { findWranglerConfig, startMiniflare } from "./workers-project.ts";
 import { ensureInstalledAsync, findLockFile, jsrToNpm, parsePackageSpecifier } from "../runtime/node-hooks.mjs";
 
 /** The driver Worker's modules; the first is its main module. */
-export const WORKER_MODULES = ["workerd-worker.mjs", "display.mjs", "comm.mjs", "host.mjs", "widget.mjs", "table.mjs", "table-paging.mjs", "sql.mjs", "chart.mjs", "evaluator.mjs", "introspect.mjs"];
+export const WORKER_MODULES = ["workerd-worker.mjs", "display.mjs", "comm.mjs", "host.mjs", "widget.mjs", "table.mjs", "table-paging.mjs", "sql.mjs", "chart.mjs", "evaluator.mjs", "introspect.mjs", "primordials.mjs"];
 
 /** See BunTarget: how long an interrupted cell has to show it isn't busy. */
 export const INTERRUPT_GRACE_MS = 500;
@@ -215,6 +215,26 @@ export async function bundleModule(specifier: string, cwd: string): Promise<stri
 /** Rejects a request whose reply the host no longer waits for. */
 class Abandoned extends Error {}
 
+/** How long to wait between attempts to reach workerd's socket while it starts. */
+export const SOCKET_RETRY_MS = 50;
+
+/**
+ * Retries `connect` until it succeeds or `stopped()` turns true, then rethrows
+ * the last error. There is no attempt cap: workerd can take longer than any
+ * fixed count to create its socket on a loaded machine, so the caller's start
+ * deadline (or workerd exiting) is what ends the wait.
+ */
+export async function connectUntilStopped<T>(connect: () => Promise<T>, stopped: () => boolean, retryMs: number): Promise<T> {
+  for (;;) {
+    try {
+      return await connect();
+    } catch (err) {
+      if (stopped()) throw err;
+      await new Promise((r) => setTimeout(r, retryMs));
+    }
+  }
+}
+
 function isRecord(value: unknown): value is CdpParams {
   return typeof value === "object" && value !== null;
 }
@@ -390,16 +410,12 @@ export class RawWorkerd implements WorkerHost {
     });
     exited.catch(() => {});
 
-    const ready = (async () => {
-      for (let i = 0;; i++) {
-        try {
-          return await connectUnixWebSocket(socket, { headers: { "x-cdpk-token": token } });
-        } catch (err) {
-          if (i >= 200) throw err;
-          await new Promise((r) => setTimeout(r, 50));
-        }
-      }
-    })();
+    let settled = false;
+    const ready = connectUntilStopped(
+      () => connectUnixWebSocket(socket, { headers: { "x-cdpk-token": token } }),
+      () => settled,
+      SOCKET_RETRY_MS,
+    );
     try {
       const host = new RawWorkerd(child, await withStartTimeout(Promise.race([ready, exited]), "workerd"), compatibilityDate);
       starting = false;
@@ -408,6 +424,8 @@ export class RawWorkerd implements WorkerHost {
     } catch (err) {
       child.kill();
       throw err;
+    } finally {
+      settled = true;
     }
   }
 
@@ -646,9 +664,15 @@ export class WorkerdTarget implements KernelTarget {
     return Promise.resolve();
   }
 
-  async broadcastResult(executionCount: number, result: RemoteObject): Promise<void> {
+  async broadcastResult(executionCount: number, result: RemoteObject): Promise<void | { error: ResultError }> {
     if (result.objectId === undefined) return;
-    await this.#request("broadcast", { count: executionCount, handle: result.objectId });
+    const reply = await this.#request("broadcast", { count: executionCount, handle: result.objectId, reportError: false });
+    if (isRecord(reply.error)) {
+      const { ename, evalue, traceback } = reply.error;
+      return {
+        error: { ename: String(ename), evalue: String(evalue), traceback: Array.isArray(traceback) ? traceback.map(String) : [] },
+      };
+    }
   }
 
   async dispatchComm(
