@@ -11,8 +11,9 @@ permissions: {}
 
 jobs:
   linked-issue:
-    # Dependabot's bumps answer .github/dependabot.yml, not an issue.
-    if: github.event.pull_request.user.login != 'dependabot[bot]'
+    # Dependabot's bumps answer .github/dependabot.yml, not an issue. A repository
+    # with issues turned off (a fork) has no issue to link, so the rule is skipped there.
+    if: github.event.pull_request.user.login != 'dependabot[bot]' && github.event.repository.has_issues
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
