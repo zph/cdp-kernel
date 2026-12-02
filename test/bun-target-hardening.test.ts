@@ -9,8 +9,22 @@ import { BunTarget } from "../src/bun-target.ts";
 import { Interrupted, type TargetEvents } from "../src/target.ts";
 import { loadTypeStripper } from "../src/transform.ts";
 import { hasBun } from "./bun.ts";
-/** A gated ps helper can still be writing into a scratch dir as it is removed (ENOTEMPTY on Linux). */
-const RM_RETRIES = 5;
+/** The kernel's last idle ps snapshot can still write into a scratch dir as it is removed (ENOTEMPTY on Linux). */
+const RM_RETRIES = 20;
+const RM_RETRY_MS = 50;
+
+/** Removes `dir`, starting over when a late write refills it: rmSync's own maxRetries only retries the final rmdir. */
+function removeScratch(dir: string): void {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      rmSync(dir, { recursive: true, force: true });
+      return;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "ENOTEMPTY" || attempt >= RM_RETRIES) throw err;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, RM_RETRY_MS);
+    }
+  }
+}
 
 await loadTypeStripper("esbuild");
 
@@ -49,7 +63,7 @@ async function launch(
   );
   t.after(() => {
     target.kill();
-    rmSync(dir, { recursive: true, force: true, maxRetries: RM_RETRIES });
+    removeScratch(dir);
   });
   const evaluate = (code: string, cell?: number) =>
     target.evaluate(target.transform(code, {}), cell === undefined ? undefined : { cell, executionCount: cell });
@@ -153,7 +167,7 @@ test("BUNK-037: descendants are signalled while the interrupted cell still runs"
   const psGate = join(dir, "ps-go");
   const h = await launch(t, { psCommand: gatedPs(dir, psGate) });
   // After launch, so it runs after the kill: hooks run first-in-first-out, and an idle snapshot may still be writing here.
-  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: RM_RETRIES }));
+  t.after(() => removeScratch(dir));
   const cell = h.evaluate(holdUntil(join(dir, "never")), 1);
   await startedPrinted(h.streams);
   const interrupting = h.target.interrupt();
@@ -170,7 +184,7 @@ test("BUNK-038: an interrupt during the pre-cell snapshot wait interrupts that c
   // Call 1 is the snapshot the cell's evaluate waits on.
   const h = await launch(t, { psCommand: gatedPs(dir, psGate, 1) });
   // After launch, so it runs after the kill: hooks run first-in-first-out, and an idle snapshot may still be writing here.
-  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: RM_RETRIES }));
+  t.after(() => removeScratch(dir));
   const cell = h.evaluate(`await (await import("node:fs")).promises.writeFile(${JSON.stringify(ranMarker)}, "ran");`, 1);
   const outcome = cell.then(
     () => undefined,
@@ -190,7 +204,7 @@ test("BUNK-037: no SIGINT to descendants when the cell ended and another began b
   const secondGo = join(dir, "second-go");
   const h = await launch(t, { psCommand: gatedPs(dir, psGate) });
   // After launch, so it runs after the kill: hooks run first-in-first-out, and an idle snapshot may still be writing here.
-  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: RM_RETRIES }));
+  t.after(() => removeScratch(dir));
   const first = h.evaluate(holdUntil(firstGo), 1);
   await startedPrinted(h.streams);
   const interrupting = h.target.interrupt();
@@ -214,7 +228,7 @@ test("BUNK-037: a process present at cell start is not signalled by an interrupt
   chmodSync(ps, 0o755);
   const h = await launch(t, { psCommand: ps });
   // After launch, so it runs after the kill: hooks run first-in-first-out, and an idle snapshot may still be writing here.
-  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: RM_RETRIES }));
+  t.after(() => removeScratch(dir));
   const cell = h.evaluate(holdUntil(join(dir, "never")), 1);
   await startedPrinted(h.streams);
   await h.target.interrupt();
@@ -236,7 +250,7 @@ test("BUNK-037: without a pre-cell snapshot an interrupt signals no descendant a
   t.after(() => void (console.error = realError));
   const h = await launch(t, { psCommand: ps });
   // After launch, so it runs after the kill: hooks run first-in-first-out, and an idle snapshot may still be writing here.
-  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: RM_RETRIES }));
+  t.after(() => removeScratch(dir));
   const cell = h.evaluate(holdUntil(join(dir, "never")), 1);
   await startedPrinted(h.streams);
   await h.target.interrupt();
