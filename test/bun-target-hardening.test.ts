@@ -35,6 +35,7 @@ const FAKE_DESCENDANT_PID = 424242;
 const INTERRUPT_SIGNAL = "SIGINT";
 /** On Linux a failing ps falls back to /proc (descendantPids), so the snapshot is never missing there. */
 const NO_SNAPSHOT_UNREACHABLE_ON_LINUX = "a failing ps falls back to /proc on Linux, so there is always a snapshot";
+const PROC_FALLBACK_LINUX_ONLY = "descendantPids falls back to /proc only on Linux";
 
 type Launched = {
   target: BunTarget;
@@ -130,6 +131,18 @@ function gatedPs(dir: string, gate: string, gatedCall = 2): string {
   writeFileSync(
     ps,
     `#!/bin/sh\nn=$(cat '${counter}' 2>/dev/null || echo 0)\nn=$((n+1))\necho $n > '${counter}'\n/bin/ps -A -o pid=,ppid=\n[ "$n" = "${gatedCall}" ] || exit 0\nwhile [ ! -f '${gate}' ]; do sleep 0.02; done\nparent=$PPID\n/bin/ps -A -o pid=,ppid= | awk -v p="$parent" '$2==p{print ${FAKE_DESCENDANT_PID}, $1}'\n`,
+  );
+  chmodSync(ps, 0o755);
+  return ps;
+}
+
+/** A fake ps whose first call (the pre-cell snapshot) fails; later calls also list FAKE_DESCENDANT_PID as a child of bun. */
+function firstCallFailsPs(dir: string): string {
+  const ps = join(dir, "ps");
+  const counter = join(dir, "ps-calls");
+  writeFileSync(
+    ps,
+    `#!/bin/sh\nif [ ! -f '${counter}' ]; then echo 1 > '${counter}'; exit 1; fi\n/bin/ps -A -o pid=,ppid=\nparent=$PPID\n/bin/ps -A -o pid=,ppid= | awk -v p="$parent" '$2==p{print ${FAKE_DESCENDANT_PID}, $1}'\n`,
   );
   chmodSync(ps, 0o755);
   return ps;
@@ -240,10 +253,7 @@ test("BUNK-037: without a pre-cell snapshot an interrupt signals no descendant a
   const sent = recordInterrupts(t);
   const dir = mkdtempSync(join(tmpdir(), "cdpk-harden-ps-"));
   // The first call (the snapshot) fails; later ones list the fake descendant.
-  const ps = join(dir, "ps");
-  const counter = join(dir, "ps-calls");
-  writeFileSync(ps, `#!/bin/sh\nif [ ! -f '${counter}' ]; then echo 1 > '${counter}'; exit 1; fi\n/bin/ps -A -o pid=,ppid=\nparent=$PPID\n/bin/ps -A -o pid=,ppid= | awk -v p="$parent" '$2==p{print ${FAKE_DESCENDANT_PID}, $1}'\n`);
-  chmodSync(ps, 0o755);
+  const ps = firstCallFailsPs(dir);
   const logged: string[] = [];
   const realError = console.error;
   console.error = (...args: unknown[]) => void logged.push(args.join(" "));
@@ -257,4 +267,24 @@ test("BUNK-037: without a pre-cell snapshot an interrupt signals no descendant a
   await assert.rejects(cell, Interrupted);
   assert.deepEqual(sent, []);
   assert.ok(logged.some((l) => l.includes("snapshot")), `logged: ${logged.join(" | ")}`);
+});
+
+test("BUNK-037: on Linux a failed ps snapshot falls back to /proc, so a new descendant is still signalled", { skip: skip || (process.platform !== "linux" && PROC_FALLBACK_LINUX_ONLY) }, async (t) => {
+  const sent = recordInterrupts(t);
+  const dir = mkdtempSync(join(tmpdir(), "cdpk-harden-ps-"));
+  // The first call (the snapshot) fails, so the snapshot comes from /proc, which has no fake descendant; later calls list it.
+  const ps = firstCallFailsPs(dir);
+  const logged: string[] = [];
+  const realError = console.error;
+  console.error = (...args: unknown[]) => void logged.push(args.join(" "));
+  t.after(() => void (console.error = realError));
+  const h = await launch(t, { psCommand: ps });
+  // After launch, so it runs after the kill: hooks run first-in-first-out, and an idle snapshot may still be writing here.
+  t.after(() => removeScratch(dir));
+  const cell = h.evaluate(holdUntil(join(dir, "never")), 1);
+  await startedPrinted(h.streams);
+  await h.target.interrupt();
+  await assert.rejects(cell, Interrupted);
+  assert.deepEqual(sent, [FAKE_DESCENDANT_PID]);
+  assert.ok(!logged.some((l) => l.includes("snapshot")), `logged: ${logged.join(" | ")}`);
 });
