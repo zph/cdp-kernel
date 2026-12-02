@@ -19,6 +19,8 @@ const POLL_MS = 10;
 const FORGED_ID_LIMIT = 60;
 const FAKE_DESCENDANT_PID = 424242;
 const INTERRUPT_SIGNAL = "SIGINT";
+/** On Linux a failing ps falls back to /proc (descendantPids), so the snapshot is never missing there. */
+const NO_SNAPSHOT_UNREACHABLE_ON_LINUX = "a failing ps falls back to /proc on Linux, so there is always a snapshot";
 
 type Launched = {
   target: BunTarget;
@@ -148,9 +150,10 @@ async function startedPrinted(streams: Launched["streams"]): Promise<void> {
 test("BUNK-037: descendants are signalled while the interrupted cell still runs", { skip }, async (t) => {
   const sent = recordInterrupts(t);
   const dir = mkdtempSync(join(tmpdir(), "cdpk-harden-ps-"));
-  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: RM_RETRIES }));
   const psGate = join(dir, "ps-go");
   const h = await launch(t, { psCommand: gatedPs(dir, psGate) });
+  // After launch, so it runs after the kill: hooks run first-in-first-out, and an idle snapshot may still be writing here.
+  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: RM_RETRIES }));
   const cell = h.evaluate(holdUntil(join(dir, "never")), 1);
   await startedPrinted(h.streams);
   const interrupting = h.target.interrupt();
@@ -162,11 +165,12 @@ test("BUNK-037: descendants are signalled while the interrupted cell still runs"
 
 test("BUNK-038: an interrupt during the pre-cell snapshot wait interrupts that cell", { skip }, async (t) => {
   const dir = mkdtempSync(join(tmpdir(), "cdpk-harden-ps-"));
-  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: RM_RETRIES }));
   const psGate = join(dir, "ps-go");
   const ranMarker = join(dir, "cell-ran");
   // Call 1 is the snapshot the cell's evaluate waits on.
   const h = await launch(t, { psCommand: gatedPs(dir, psGate, 1) });
+  // After launch, so it runs after the kill: hooks run first-in-first-out, and an idle snapshot may still be writing here.
+  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: RM_RETRIES }));
   const cell = h.evaluate(`await (await import("node:fs")).promises.writeFile(${JSON.stringify(ranMarker)}, "ran");`, 1);
   const outcome = cell.then(
     () => undefined,
@@ -181,11 +185,12 @@ test("BUNK-038: an interrupt during the pre-cell snapshot wait interrupts that c
 test("BUNK-037: no SIGINT to descendants when the cell ended and another began before ps returned", { skip }, async (t) => {
   const sent = recordInterrupts(t);
   const dir = mkdtempSync(join(tmpdir(), "cdpk-harden-ps-"));
-  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: RM_RETRIES }));
   const psGate = join(dir, "ps-go");
   const firstGo = join(dir, "first-go");
   const secondGo = join(dir, "second-go");
   const h = await launch(t, { psCommand: gatedPs(dir, psGate) });
+  // After launch, so it runs after the kill: hooks run first-in-first-out, and an idle snapshot may still be writing here.
+  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: RM_RETRIES }));
   const first = h.evaluate(holdUntil(firstGo), 1);
   await startedPrinted(h.streams);
   const interrupting = h.target.interrupt();
@@ -203,12 +208,13 @@ test("BUNK-037: no SIGINT to descendants when the cell ended and another began b
 test("BUNK-037: a process present at cell start is not signalled by an interrupt of the cell", { skip }, async (t) => {
   const sent = recordInterrupts(t);
   const dir = mkdtempSync(join(tmpdir(), "cdpk-harden-ps-"));
-  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: RM_RETRIES }));
   // Every ps call lists the fake descendant, so the snapshot taken before the cell holds it.
   const ps = join(dir, "ps");
   writeFileSync(ps, `#!/bin/sh\n/bin/ps -A -o pid=,ppid=\nparent=$PPID\n/bin/ps -A -o pid=,ppid= | awk -v p="$parent" '$2==p{print ${FAKE_DESCENDANT_PID}, $1}'\n`);
   chmodSync(ps, 0o755);
   const h = await launch(t, { psCommand: ps });
+  // After launch, so it runs after the kill: hooks run first-in-first-out, and an idle snapshot may still be writing here.
+  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: RM_RETRIES }));
   const cell = h.evaluate(holdUntil(join(dir, "never")), 1);
   await startedPrinted(h.streams);
   await h.target.interrupt();
@@ -216,10 +222,9 @@ test("BUNK-037: a process present at cell start is not signalled by an interrupt
   assert.deepEqual(sent, []);
 });
 
-test("BUNK-037: without a pre-cell snapshot an interrupt signals no descendant and says why", { skip }, async (t) => {
+test("BUNK-037: without a pre-cell snapshot an interrupt signals no descendant and says why", { skip: skip || (process.platform === "linux" && NO_SNAPSHOT_UNREACHABLE_ON_LINUX) }, async (t) => {
   const sent = recordInterrupts(t);
   const dir = mkdtempSync(join(tmpdir(), "cdpk-harden-ps-"));
-  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: RM_RETRIES }));
   // The first call (the snapshot) fails; later ones list the fake descendant.
   const ps = join(dir, "ps");
   const counter = join(dir, "ps-calls");
@@ -230,6 +235,8 @@ test("BUNK-037: without a pre-cell snapshot an interrupt signals no descendant a
   console.error = (...args: unknown[]) => void logged.push(args.join(" "));
   t.after(() => void (console.error = realError));
   const h = await launch(t, { psCommand: ps });
+  // After launch, so it runs after the kill: hooks run first-in-first-out, and an idle snapshot may still be writing here.
+  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: RM_RETRIES }));
   const cell = h.evaluate(holdUntil(join(dir, "never")), 1);
   await startedPrinted(h.streams);
   await h.target.interrupt();
