@@ -1,3 +1,4 @@
+// @ts-self-types="./frames.d.mts"
 // The fd 3 framing shared by the kernel host and the Bun runtime (BUNK-028).
 // A frame is one UTF-8 JSON line, optionally followed by raw bytes. The bytes
 // are read only when the reader's `expectsBinary` asks for them for that line,
